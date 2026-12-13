@@ -18,6 +18,7 @@ Escribe:
 Las imágenes del instalador llevan texto: necesita las fuentes Segoe UI de
 Windows (en otro sistema, pon la ruta de una fuente en FUENTE_*).
 """
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -88,7 +89,19 @@ def instalador_pequeno(n: int) -> Image.Image:
     return img
 
 
+def generate_installer_images(out: Path) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    for pct, (w, h), n in ((100, (164, 314), 55), (150, (246, 471), 83), (200, (328, 628), 110)):
+        instalador_grande(w, h).save(out / f"grande-{pct}.bmp")
+        instalador_pequeno(n).save(out / f"pequena-{pct}.bmp")
+
+
 def main() -> None:
+    if "--installer-only" in sys.argv[1:]:
+        generate_installer_images(RAIZ / "instalador" / "preparado" / "imagenes")
+        print("installer wizard images ready")
+        return
+
     visor = RAIZ / "crates" / "visor"
     sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
     imgs = [icono(s) for s in sizes]
@@ -102,11 +115,7 @@ def main() -> None:
         d.mkdir(parents=True, exist_ok=True)
         icono(n).save(d / "ic_launcher.png")
 
-    out = RAIZ / "instalador" / "imagenes"
-    out.mkdir(parents=True, exist_ok=True)
-    for pct, (w, h), n in ((100, (164, 314), 55), (150, (246, 471), 83), (200, (328, 628), 110)):
-        instalador_grande(w, h).save(out / f"grande-{pct}.bmp")
-        instalador_pequeno(n).save(out / f"pequena-{pct}.bmp")
+    generate_installer_images(RAIZ / "instalador" / "preparado" / "imagenes")
     print("icono e imágenes del instalador listos")
 
 

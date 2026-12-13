@@ -51,6 +51,7 @@ jobs:
         run: |
           $hay = (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -or (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
           if (-not $hay) { choco install innosetup -y --no-progress }
+          python -m pip install --quiet pillow
 
       - name: Construir el instalador
         shell: pwsh

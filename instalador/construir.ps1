@@ -36,6 +36,10 @@ if (-not $iscc) {
 }
 if (-not $iscc) { throw "No encuentro Inno Setup (ISCC.exe). Instálalo desde jrsoftware.org" }
 
+# Generate Inno Setup wizard banner BMPs on the fly into instalador\preparado\imagenes.
+python "$raiz\tools\gen_icono.py" --installer-only
+if ($LASTEXITCODE -ne 0) { throw "failed to generate installer wizard images (requires Python + Pillow)" }
+
 & $iscc "/DAppVersion=$version" "$PSScriptRoot\cota.iss"
 if ($LASTEXITCODE -ne 0) { throw "falló Inno Setup" }
 
