@@ -1,0 +1,73 @@
+name: Update Scoop Bucket
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.1.7)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  update-scoop:
+    name: Update bucket/cotapdf.json
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Update Scoop manifest from published release hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          X64_NAME="CotaPDF-${VERSION}-portable-x64.exe"
+          ARM64_NAME="CotaPDF-${VERSION}-portable-arm64.exe"
+
+          # Read hashes from SHA256SUMS.txt (fallback to GitHub release asset digests).
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          if gh release download "$TAG" --repo "${{ github.repository }}" --pattern "SHA256SUMS.txt" --dir "$TMP" 2>/dev/null; then
+            X64_HASH="$(awk -v f="$X64_NAME" '$2 == f { print $1; exit }' "$TMP/SHA256SUMS.txt")"
+            ARM64_HASH="$(awk -v f="$ARM64_NAME" '$2 == f { print $1; exit }' "$TMP/SHA256SUMS.txt")"
+          else
+            JSON="$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets)"
+            X64_HASH="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(next((a["digest"].removeprefix("sha256:") for a in d["assets"] if a["name"]==sys.argv[2]), ""))' "$JSON" "$X64_NAME")"
+            ARM64_HASH="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(next((a["digest"].removeprefix("sha256:") for a in d["assets"] if a["name"]==sys.argv[2]), ""))' "$JSON" "$ARM64_NAME")"
+          fi
+
+          if [ -z "$X64_HASH" ] || [ -z "$ARM64_HASH" ]; then
+            echo "ERROR: Missing portable x64 or arm64 hash for $TAG" >&2
+            exit 1
+          fi
+
+          python3 - "$VERSION" "$X64_HASH" "$ARM64_HASH" <<'PY'
+          import json, pathlib, sys
+          version, h64, harm = sys.argv[1], sys.argv[2], sys.argv[3]
+          p = pathlib.Path("bucket/cotapdf.json")
+          m = json.loads(p.read_text(encoding="utf-8"))
+          m["version"] = version
+          m["architecture"]["64bit"]["url"] = f"https://github.com/robexe7/cotapdf/releases/download/v{version}/CotaPDF-{version}-portable-x64.exe#/cotapdf.exe"
+          m["architecture"]["64bit"]["hash"] = h64
+          m["architecture"]["arm64"]["url"] = f"https://github.com/robexe7/cotapdf/releases/download/v{version}/CotaPDF-{version}-portable-arm64.exe#/cotapdf.exe"
+          m["architecture"]["arm64"]["hash"] = harm
+          p.write_text(json.dumps(m, indent=4) + "\n", encoding="utf-8")
+          PY
+
+          git config user.name "Robexe"
+          git config user.email "254796564+robexe7@users.noreply.github.com"
+          git add bucket/cotapdf.json
+          if git diff --cached --quiet; then
+            echo "Scoop manifest already up to date."
+          else
+            git commit -m "Update Scoop manifest to v${VERSION} [skip ci]"
+            git push origin main
+          fi

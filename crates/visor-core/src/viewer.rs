@@ -161,6 +161,50 @@ pub struct Viewer {
     /// Navigation jump history (`Alt+Left` / `Alt+Right`) storing `(x, y, zoom)`.
     nav_back: Vec<(f64, f64, f64)>,
     nav_fwd: Vec<(f64, f64, f64)>,
+    /// Split-view orientation (Off / Left-Right / Top-Bottom).
+    split_mode: SplitMode,
+    /// Which pane (`0` = primary left/top, `1` = secondary right/bottom) is currently live in `self`.
+    active_pane: usize,
+    /// Camera state for the non-active pane when `split_mode != SplitMode::Off`.
+    split_cam: Option<PaneCamera>,
+}
+
+/// Split-view orientation for reading two independent locations of the same PDF at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitMode {
+    #[default]
+    Off,
+    /// Two side-by-side panes (left | right).
+    Vertical,
+    /// Two stacked panes (top / bottom).
+    Horizontal,
+}
+
+impl SplitMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            SplitMode::Off => SplitMode::Vertical,
+            SplitMode::Vertical => SplitMode::Horizontal,
+            SplitMode::Horizontal => SplitMode::Off,
+        }
+    }
+}
+
+/// Independent viewport camera for the secondary pane in Split View.
+#[derive(Clone, Debug)]
+struct PaneCamera {
+    x: f64,
+    y: f64,
+    zoom: f64,
+    settled: f64,
+    recent_zooms: Vec<f64>,
+    zoom_changed: Option<Instant>,
+    w: u32,
+    h: u32,
+    fitted: bool,
+    touched: bool,
+    nav_back: Vec<(f64, f64, f64)>,
+    nav_fwd: Vec<(f64, f64, f64)>,
 }
 
 /// Lo que se sabe de una hoja para medir en ella.
@@ -351,6 +395,9 @@ impl Viewer {
             links: Default::default(),
             nav_back: Vec::new(),
             nav_fwd: Vec::new(),
+            split_mode: SplitMode::Off,
+            active_pane: 0,
+            split_cam: None,
         }
         .with_fields())
     }
@@ -358,6 +405,111 @@ impl Viewer {
     /// true si en el último fotograma todo lo visible estaba nítido.
     pub fn sharp(&self) -> bool {
         self.sharp && !self.pinching && self.zoom_changed.is_none()
+    }
+
+    /// Current split-view mode (`Off`, `Vertical`, `Horizontal`).
+    pub fn split_mode(&self) -> SplitMode {
+        self.split_mode
+    }
+
+    /// Index of the focused pane (`0` = left/top, `1` = right/bottom).
+    pub fn active_pane(&self) -> usize {
+        self.active_pane
+    }
+
+    fn snapshot_camera(&self) -> PaneCamera {
+        PaneCamera {
+            x: self.x,
+            y: self.y,
+            zoom: self.zoom,
+            settled: self.settled,
+            recent_zooms: self.recent_zooms.clone(),
+            zoom_changed: self.zoom_changed,
+            w: self.w,
+            h: self.h,
+            fitted: self.fitted,
+            touched: self.touched,
+            nav_back: self.nav_back.clone(),
+            nav_fwd: self.nav_fwd.clone(),
+        }
+    }
+
+    fn swap_with_split(&mut self) {
+        if let Some(cam) = self.split_cam.as_mut() {
+            std::mem::swap(&mut self.x, &mut cam.x);
+            std::mem::swap(&mut self.y, &mut cam.y);
+            std::mem::swap(&mut self.zoom, &mut cam.zoom);
+            std::mem::swap(&mut self.settled, &mut cam.settled);
+            std::mem::swap(&mut self.recent_zooms, &mut cam.recent_zooms);
+            std::mem::swap(&mut self.zoom_changed, &mut cam.zoom_changed);
+            std::mem::swap(&mut self.w, &mut cam.w);
+            std::mem::swap(&mut self.h, &mut cam.h);
+            std::mem::swap(&mut self.fitted, &mut cam.fitted);
+            std::mem::swap(&mut self.touched, &mut cam.touched);
+            std::mem::swap(&mut self.nav_back, &mut cam.nav_back);
+            std::mem::swap(&mut self.nav_fwd, &mut cam.nav_fwd);
+            self.active_pane = 1 - self.active_pane;
+        }
+    }
+
+    /// Enables, switches orientation of, or closes Split View.
+    /// Turning on copies the active camera to the second pane so both start at the current reading spot.
+    pub fn set_split_mode(&mut self, mode: SplitMode) {
+        if self.split_mode == mode {
+            return;
+        }
+        match mode {
+            SplitMode::Off => {
+                if self.active_pane != 0 {
+                    self.swap_with_split();
+                }
+                self.split_cam = None;
+                self.split_mode = SplitMode::Off;
+            }
+            SplitMode::Vertical | SplitMode::Horizontal => {
+                if self.split_cam.is_none() {
+                    let mut cam = self.snapshot_camera();
+                    cam.nav_back.clear();
+                    cam.nav_fwd.clear();
+                    self.split_cam = Some(cam);
+                    self.active_pane = 0;
+                }
+                self.split_mode = mode;
+            }
+        }
+    }
+
+    /// Focuses pane `0` or `1` so subsequent navigation, scroll, zoom, and editing target it.
+    pub fn focus_pane(&mut self, pane: usize) {
+        let pane = pane.min(1);
+        if self.split_mode != SplitMode::Off && pane != self.active_pane {
+            self.swap_with_split();
+            self.clamp();
+        }
+    }
+
+    /// Runs `f` with `pane` temporarily active, then restores the previous active pane.
+    pub fn with_pane<R>(&mut self, pane: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let pane = pane.min(1);
+        let switched = self.split_mode != SplitMode::Off && pane != self.active_pane;
+        if switched {
+            self.swap_with_split();
+        }
+        let res = f(self);
+        if switched {
+            self.swap_with_split();
+        }
+        res
+    }
+
+    /// Current page index of `pane` (`0` or `1`).
+    pub fn pane_page(&mut self, pane: usize) -> usize {
+        self.with_pane(pane, |v| v.current_page())
+    }
+
+    /// Vertical scrollbar metrics `(pos, visible, total)` of `pane`.
+    pub fn pane_scroll_v(&mut self, pane: usize) -> (f64, f64, f64) {
+        self.with_pane(pane, |v| v.scroll_v())
     }
 
     /// Capas del documento con su visibilidad actual.
@@ -640,7 +792,7 @@ impl Viewer {
         let Some(t) = self.texts.get(i) else {
             return false;
         };
-        t.char_near(p, 0.5).is_some()
+        t.char_near(p, 8.0).is_some()
     }
 
     /// Página y punto PDF bajo un punto de la pantalla, aunque caiga fuera
@@ -665,13 +817,13 @@ impl Viewer {
         let Some((i, p)) = self.page_point(sx, sy) else {
             return false;
         };
-        let Some(t) = self.texts.get(i) else {
+        // Load page text synchronously on demand if background prefetch hasn't finished yet.
+        let Some(t) = self.texts.load(&self.engine.shared.doc, i) else {
             return false;
         };
-        if t.char_near(p, 0.5).is_none() {
-            return false;
-        }
-        let Some(c) = t.caret_near(p, 0.5) else {
+        // `max_dist` is in PDF points (dx + dy*3): 10 pt allows starting a drag right next to a word
+        // or inside a space between words while keeping real page margins available for drag-panning.
+        let Some(c) = t.caret_near(p, 10.0) else {
             return false;
         };
         self.selection = Some(Selection {
@@ -687,7 +839,9 @@ impl Viewer {
         let Some((i, p)) = self.page_point_any(sx, sy) else {
             return;
         };
-        let Some(t) = self.texts.get(i) else { return };
+        let Some(t) = self.texts.load(&self.engine.shared.doc, i) else {
+            return;
+        };
         if t.chars.is_empty() {
             // Página sin texto: la selección llega hasta su principio o su final.
             let c = if (i, 0) < sel.anchor { usize::MAX } else { 0 };
@@ -710,10 +864,10 @@ impl Viewer {
         let Some((page, p)) = self.page_point(sx, sy) else {
             return false;
         };
-        let Some(t) = self.texts.get(page) else {
+        let Some(t) = self.texts.load(&self.engine.shared.doc, page) else {
             return false;
         };
-        let Some(idx) = t.char_near(p, 0.5) else {
+        let Some(idx) = t.char_near(p, 10.0) else {
             return false;
         };
         if idx >= t.chars.len() {
@@ -761,8 +915,8 @@ impl Viewer {
     /// screen coordinates `(sx, sy)` for 1-click existing text editing.
     pub fn text_line_at(&self, sx: f64, sy: f64) -> Option<(usize, usize, usize, (f64, f64, f64, f64))> {
         let (page, p) = self.page_point(sx, sy)?;
-        let t = self.texts.get(page)?;
-        let idx = t.char_near(p, 0.7)?;
+        let t = self.texts.load(&self.engine.shared.doc, page)?;
+        let idx = t.char_near(p, 8.0)?;
         if idx >= t.chars.len() {
             return None;
         }
@@ -996,7 +1150,13 @@ impl Viewer {
 
     /// Rellena campos (con deshacer).
     pub fn fill_fields(&mut self, changes: &[(motor::ObjRef, motor::forms::Value)]) -> motor::Result<()> {
-        let bytes = motor::forms::fill(&self.engine.shared.doc, changes)?;
+        self.fill_fields_styled(changes, None, false)
+    }
+
+    /// Rellena campos con letra de `size` puntos (`None`: la del campo) y en
+    /// negrita si `bold`.
+    pub fn fill_fields_styled(&mut self, changes: &[(motor::ObjRef, motor::forms::Value)], size: Option<f64>, bold: bool) -> motor::Result<()> {
+        let bytes = motor::forms::fill_styled(&self.engine.shared.doc, changes, size, bold)?;
         self.apply_bytes(bytes, Scope::AllAnnotations)
     }
 
@@ -1044,17 +1204,27 @@ impl Viewer {
     }
 
     /// Texto seleccionado (hasta 4 páginas) en el hilo actual: para buscarlo.
+    /// Number of pages covered by the active selection, if any.
+    pub fn selection_page_span(&self) -> Option<usize> {
+        let sel = self.selection.filter(|s| !s.is_empty())?;
+        let (s, e) = sel.ordered();
+        Some(e.0 - s.0 + 1)
+    }
+
     pub fn selection_text_now(&self) -> Option<String> {
         let sel = self.selection.filter(|s| !s.is_empty())?;
         let (s, e) = sel.ordered();
-        let mut out = String::new();
+        let mut parts = Vec::new();
         for p in s.0..=e.0.min(s.0 + 3) {
             let t = self.texts.load(&self.engine.shared.doc, p)?;
             if let Some((a, b)) = sel.page_range(p) {
-                out.push_str(&t.range_text(a, b));
+                let chunk = t.range_text(a, b);
+                if !chunk.is_empty() {
+                    parts.push(chunk);
+                }
             }
         }
-        Some(out)
+        Some(parts.join("\n\n"))
     }
 
     /// Resalta en amarillo el texto seleccionado (anotación de resaltado).
@@ -1463,6 +1633,11 @@ impl Viewer {
         self.add_text_colored(page, at, text, size, [0.0, 0.0, 0.0])
     }
 
+    /// Texto libre negro con tamaño y negrita a elegir.
+    pub fn add_text_styled(&mut self, page: usize, at: Pt, text: &str, size: f64, bold: bool) -> motor::Result<()> {
+        self.add_text_full(page, at, text, size, [0.0, 0.0, 0.0], bold)
+    }
+
     /// Escribe una caja de texto con color y tamaño personalizados en `page`,
     /// actualizando los mosaicos tocados al instante (sin parpadeos).
     pub fn add_text_colored(
@@ -1473,9 +1648,13 @@ impl Viewer {
         size: f64,
         rgb: [f32; 3],
     ) -> motor::Result<()> {
+        self.add_text_full(page, at, text, size, rgb, false)
+    }
+
+    fn add_text_full(&mut self, page: usize, at: Pt, text: &str, size: f64, rgb: [f32; 3], bold: bool) -> motor::Result<()> {
         let old_av = self.engine.shared.annot_version(page);
         let was_plain = self.engine.shared.annots_empty(page) == Some(true);
-        let b = motor::annot::add_free_text(&self.engine.shared.doc, page, at, text, size, rgb)?;
+        let b = motor::annot::add_free_text_styled(&self.engine.shared.doc, page, at, text, size, rgb, bold)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))?;
         if let Some(a) = self.annotations(page).last() {
             let r = a.rect;
@@ -1977,8 +2156,18 @@ impl Viewer {
     }
 
     pub fn set_annot_contents(&mut self, page: usize, id: motor::ObjRef, text: &str) -> motor::Result<()> {
-        let b = motor::annot::set_contents(&self.engine.shared.doc, id, text)?;
+        self.set_annot_contents_styled(page, id, text, None)
+    }
+
+    /// Igual, cambiando también tamaño y negrita si es una caja de texto.
+    pub fn set_annot_contents_styled(&mut self, page: usize, id: motor::ObjRef, text: &str, style: Option<(f64, bool)>) -> motor::Result<()> {
+        let b = motor::annot::set_contents_styled(&self.engine.shared.doc, id, text, style)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))
+    }
+
+    /// Tamaño de letra y negrita de una caja de texto.
+    pub fn free_text_style(&self, id: motor::ObjRef) -> Option<(f64, bool)> {
+        motor::annot::free_text_style(&self.engine.shared.doc, id)
     }
 
     // ------------------------------------------------------------------
@@ -2800,6 +2989,75 @@ impl Viewer {
     /// Compone el fotograma directamente en un búfer con paso entre filas `stride`
     /// (permite pintar directo en una subregión de la ventana sin copiar un búfer intermedio).
     pub fn render_strided(&mut self, fb: &mut [u32], stride: usize, w: u32, h: u32) -> Option<Instant> {
+        let (wake, jobs) = self.render_strided_jobs(fb, stride, w, h);
+        if let Some(jobs) = jobs {
+            self.engine.shared.set_jobs(jobs);
+        }
+        wake
+    }
+
+    /// Renders both panes of Split View in one pass and submits a single merged tile-job queue
+    /// so both panes sharpen in parallel without cancelling each other's pending jobs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_split_strided(
+        &mut self,
+        active_fb: &mut [u32],
+        active_w: u32,
+        active_h: u32,
+        other_fb: &mut [u32],
+        other_stride: usize,
+        other_w: u32,
+        other_h: u32,
+    ) -> Option<Instant> {
+        let (wake_a, jobs_a) = self.render_strided_jobs(active_fb, active_w as usize, active_w, active_h);
+        let sharp_a = self.sharp;
+        let other = 1 - self.active_pane;
+        let (wake_b, jobs_b, sharp_b) = self.with_pane(other, |v| {
+            let (wb, jb) = v.render_strided_jobs(other_fb, other_stride, other_w, other_h);
+            (wb, jb, v.sharp)
+        });
+        self.sharp = sharp_a && sharp_b;
+
+        let merged = match (jobs_a, jobs_b) {
+            (Some(a), Some(b)) => {
+                // Interleave jobs from both panes so both sharpen simultaneously.
+                let mut out = Vec::with_capacity(a.len() + b.len());
+                let (mut ia, mut ib) = (a.into_iter(), b.into_iter());
+                loop {
+                    match (ia.next(), ib.next()) {
+                        (Some(ja), Some(jb)) => {
+                            out.push(ja);
+                            out.push(jb);
+                        }
+                        (Some(ja), None) => {
+                            out.push(ja);
+                            out.extend(ia);
+                            break;
+                        }
+                        (None, Some(jb)) => {
+                            out.push(jb);
+                            out.extend(ib);
+                            break;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                Some(out)
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(jobs) = merged {
+            self.engine.shared.set_jobs(jobs);
+        }
+        match (wake_a, wake_b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn render_strided_jobs(&mut self, fb: &mut [u32], stride: usize, w: u32, h: u32) -> (Option<Instant>, Option<Vec<Job>>) {
         if w != self.w || h != self.h {
             self.resize(w, h);
         }
@@ -3129,9 +3387,9 @@ impl Viewer {
                     }
                 }
             }
-            shared.set_jobs(jobs);
+            return (wake, Some(jobs));
         }
-        wake
+        (wake, None)
     }
 }
 

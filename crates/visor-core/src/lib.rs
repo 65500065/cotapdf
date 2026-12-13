@@ -17,5 +17,5 @@ pub mod viewer;
 
 pub use motor;
 pub use layout::PageLayout;
-pub use viewer::{PageMeasure, PageTheme, Viewer};
+pub use viewer::{PageMeasure, PageTheme, SplitMode, Viewer};
 pub mod ui;

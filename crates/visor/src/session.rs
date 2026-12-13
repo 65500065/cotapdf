@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-const MAX_RECENT: usize = 16;
+const MAX_RECENT: usize = 512;
 
 /// One recently opened PDF with its last reading position.
 #[derive(Clone, Debug)]
@@ -227,5 +227,22 @@ mod tests {
         // Broken or absurd lines are ignored.
         assert_eq!(SessionData::parse("W\t1\t2\t0\t500\t0\n").window, None);
         assert_eq!(SessionData::parse("W\tx\t2\t800\t500\t0\n").window, None);
+    }
+
+    #[test]
+    fn remembers_hundreds_of_pdfs() {
+        let mut s = SessionData::default();
+        for i in 0..250 {
+            let p = PathBuf::from(format!("/papers/ref_{i:03}.pdf"));
+            s.record(&p, i % 40, i as f64 * 12.5, 1.25);
+            s.open_tabs.push(p);
+        }
+        s.active_tab = 177;
+        let parsed = SessionData::parse(&s.serialize());
+        assert_eq!(parsed.recent.len(), 250);
+        assert_eq!(parsed.open_tabs.len(), 250);
+        assert_eq!(parsed.active_tab, 177);
+        assert_eq!(parsed.view_for(Path::new("/papers/ref_000.pdf")), Some((0, 0.0, 1.25)));
+        assert_eq!(parsed.view_for(Path::new("/papers/ref_249.pdf")), Some((9, 249.0 * 12.5, 1.25)));
     }
 }

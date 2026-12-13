@@ -32,12 +32,60 @@ Pre-built binaries are published on **[GitHub Releases](https://github.com/robex
 | **Windows 10 / 11 Installer** (x64 & ARM64) | `CotaPDF-*-instalador.exe` | Single installer that picks x64 or ARM64 automatically. No admin rights required. |
 | **Windows 10 / 11 Portable** (x64 & ARM64) | `CotaPDF-*-portable-x64.exe` · `CotaPDF-*-portable-arm64.exe` | Standalone single-file executable (zero DLLs, no installation; stores `cota-settings.txt` alongside the `.exe`). |
 | **macOS** (Apple Silicon & Intel) | `CotaPDF-*-macOS-universal.dmg` | Universal binary. Unsigned ad-hoc build: on first launch, **Right-click → Open**. |
-| **Linux** (x86_64 AppImage) | `CotaPDF-*-x86_64.AppImage` | Built on Ubuntu 22.04 (glibc 2.35+), Wayland/X11, XDG Desktop Portal, bundled fallback fonts (`chmod +x` and run). |
+| **Linux** (x86_64 AppImage, DEB & RPM) | `CotaPDF-*-x86_64.AppImage` · `cotapdf_*_amd64.deb` · `cotapdf-*-1.x86_64.rpm` | Built on Ubuntu 22.04 (glibc 2.35+), Wayland/X11, XDG Desktop Portal. Supports `COTA_CONFIG_DIR`, `XDG_CONFIG_HOME`, portable mode (`cota-settings.txt` next to the binary or `.AppImage`), and signed APT/RPM repos below. |
 | **Android** (arm64 tablets & phones) | `CotaPDF.apk` | **Zero permissions** (not even `INTERNET`). Consistently signed in CI — works with **Obtainium** and updates in place without touching your library or notes. |
+
+### Windows (Scoop)
+
+```powershell
+scoop bucket add cotapdf https://github.com/robexe7/cotapdf
+scoop install cotapdf/cotapdf
+```
+*(Automatically picks x64 or ARM64, adds `cotapdf` to PATH + Start Menu shortcut, and persists settings/session across `scoop update cotapdf`.)*
+
+### Linux Repositories (automatic updates)
+
+**Debian / Ubuntu (APT):**
+```bash
+curl -fsSL https://robexe7.github.io/cotapdf/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/cotapdf.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/cotapdf.gpg] https://robexe7.github.io/cotapdf/apt stable main" | sudo tee /etc/apt/sources.list.d/cotapdf.list
+sudo apt update && sudo apt install cotapdf
+```
+
+**Fedora (DNF):**
+```bash
+sudo curl -fsSL https://robexe7.github.io/cotapdf/rpm/cotapdf.repo -o /etc/yum.repos.d/cotapdf.repo
+sudo dnf install cotapdf
+```
+
+**openSUSE Tumbleweed (Zypper):**
+```bash
+sudo zypper addrepo --refresh https://robexe7.github.io/cotapdf/rpm/cotapdf.repo
+sudo zypper --gpg-auto-import-keys refresh && sudo zypper install cotapdf
+```
+
+### Verifying Release Downloads
+
+Every release includes `SHA256SUMS.txt` (with detached GPG signature `SHA256SUMS.txt.asc`) and GitHub SLSA Build Provenance attestations:
+
+```bash
+# Verify GitHub Actions build provenance (requires GitHub CLI)
+gh attestation verify <downloaded-file> --repo robexe7/cotapdf
+
+# Verify GPG signature & SHA-256 checksum
+curl -fsSL https://robexe7.github.io/cotapdf/gpg.key | gpg --import
+gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
 
 **Languages (6 built-in):** English (default), Español, Deutsch, Français, Português, Italiano — auto-detected from your OS on first launch.
 - **Desktop:** click the **gear icon (`Settings`)** in the top toolbar to switch language anytime (or set `COTAPDF_LANG=en|es|de|fr|pt|it`).
 - **Android:** tap the **language pill (`EN` / `ES` / …)** in the top-right corner of the Library screen.
+
+**Configuration, XDG & Portable Mode (Windows, macOS & Linux):**
+- Set `COTA_CONFIG_DIR=/path/to/dir` to redirect all configuration, session history, instance lock, saved signatures, backups, recovery snapshots, and error logs into a single directory.
+- On Linux, `XDG_CONFIG_HOME` is honored for all config and state (defaults to `~/.config/cotapdf`).
+- **Portable mode** works on Windows, macOS, and Linux (including AppImage): create an empty `cota-settings.txt` next to the executable or `.AppImage` to keep settings, session, lock, and `cota-data/` alongside the binary.
 
 ---
 
@@ -79,10 +127,12 @@ Built on the exact same Rust rendering core as the desktop app (`crates/movil` +
 
 ---
 
-## Desktop App (Windows & macOS)
+## Desktop App (Windows, macOS & Linux)
 
-- **Navigation:** Scroll to pan · `Ctrl`/`Cmd` + scroll or pinch to zoom toward cursor · drag to pan · type page number + `Enter` to jump · `Ctrl`/`Cmd` + `0` fit page, `1` actual size, `2` fit width · `Ctrl`/`Cmd` + `O` open or drag-and-drop a PDF · `L` layer panel · `Ctrl`/`Cmd` + `F` background full-text search.
-- **Text Editing & Forms:** Select text across pages (`Ctrl`/`Cmd` + `C` copy, `Ctrl`/`Cmd` + `A` select all); release selection for quick **Copy · Edit · Search · Highlight** bar; press `Enter` or `F2` to edit text directly in place. Placed text boxes (`FreeText`) can be edited inline via **Edit**, **double-click**, **`Enter`/`F2`**, or clicking with **`T`**. Click any form field to fill text, checkboxes, radios, or dropdowns, or draw & stamp a saved signature.
+- **Multi-PDF Tabs & Session Restore:** Open multiple PDFs in browser-style tabs (`+`, `Ctrl`/`Cmd` + `T` / `O`, drag-and-drop, or opening PDFs from Explorer/Finder into the existing window). Switch with `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` or scroll over the tab bar, middle-click or `Ctrl`/`Cmd` + `W` to close, `Ctrl`/`Cmd` + `Shift` + `T` to reopen the last closed tab. Remembers reading positions for up to 512 PDFs and restores large multi-tab sessions lazily in milliseconds.
+- **Split View (Same-Document Dual Panes):** Toggle with the Split View button or `Ctrl`/`Cmd` + `\` (Off / Side-by-side / Top-bottom) to compare citations, appendices, or drawings simultaneously with zero extra memory. Drag the divider to resize, scroll/zoom whichever pane the mouse hovers over, and `Shift+Click` any internal PDF link to jump directly in the other pane.
+- **Navigation & Reading Modes:** Scroll to pan · `Ctrl`/`Cmd` + scroll or pinch to zoom toward cursor · drag to pan · type page number + `Enter` to jump · `Ctrl`/`Cmd` + `0` fit page, `1` actual size, `2` fit width, `3` single / 2-page / book spread · `R` / `Shift+R` (`Ctrl`/`Cmd` + `]` / `[`) rotate page 90° CW / CCW · `Alt+D` Normal / Sepia / Dark reading theme · `Ctrl`/`Cmd` + `B` bookmarks / table of contents · `Alt+Left/Right` link history · `L` layer panel (auto-open configurable in Settings) · `Ctrl`/`Cmd` + `F` background full-text search · `Ctrl`/`Cmd` + `R` / `F5` reload (plus automatic live reload for LaTeX/Typst) · `Ctrl`/`Cmd` + `P` native printing.
+- **Text Editing & Forms:** Select text across pages (`Ctrl`/`Cmd` + `C` copy, right-click selected text to copy, `Ctrl`/`Cmd` + `A` select all); release selection for quick **Copy · Edit · Search · Highlight** bar; press `Enter` or `F2` to edit text directly in place. Placed text boxes (`FreeText`) support font size (`pt` picker + wheel) and Bold (`Ctrl+B`) and can be edited inline via **Edit**, **double-click**, **`Enter`/`F2`**, or clicking with **`T`**. Click any form field to fill text, checkboxes, radios, or dropdowns, or draw & stamp a saved signature.
 - **Annotations & Page Management:** Highlight, underline, strikethrough, squiggly, sticky notes, freehand ink, rectangles, ellipses, arrows, and visual whiteout boxes *(visual cover only, does not remove underlying PDF content)*. Drag to move, resize with handles, add comments, or organize pages from the thumbnail sidebar (rotate, delete, drag-reorder, insert another PDF, extract).
 - **Precision Measurements (Plans & CAD):** **Measure** menu with Distance, Polyline Length, Area & Perimeter, Element Counter, and Calibration. Automatic scale detection per sheet/zone with reliability badges, magnetic geometric snapping (`Shift` locks 0°/45°/90°, `Alt` disables snap), grouped totals (**Measure List** / `M`), and CSV export ready for Excel.
 

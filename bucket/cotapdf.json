@@ -1,0 +1,48 @@
+{
+    "version": "0.1.6",
+    "description": "Fast PDF reader, editor, and CAD measurement tool written from scratch in Rust",
+    "homepage": "https://github.com/robexe7/cotapdf",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/robexe7/cotapdf/releases/download/v0.1.6/CotaPDF-0.1.6-portable-x64.exe#/cotapdf.exe",
+            "hash": "77c51abd52973570e4c2b30b4f042a03bc1157223706acfe227f88074a59438b"
+        },
+        "arm64": {
+            "url": "https://github.com/robexe7/cotapdf/releases/download/v0.1.6/CotaPDF-0.1.6-portable-arm64.exe#/cotapdf.exe",
+            "hash": "a3e2725375ee07924373dc6f5ba210088e4691f38e81cfb3757e356156f2a6d6"
+        }
+    },
+    "pre_install": [
+        "if (!(Test-Path \"$persist_dir\\cota-settings.txt\")) { New-Item \"$dir\\cota-settings.txt\" -ItemType File -Force | Out-Null }",
+        "if (!(Test-Path \"$persist_dir\\cota-session.txt\")) { New-Item \"$dir\\cota-session.txt\" -ItemType File -Force | Out-Null }",
+        "if (!(Test-Path \"$persist_dir\\cota-signed-ok.txt\")) { New-Item \"$dir\\cota-signed-ok.txt\" -ItemType File -Force | Out-Null }"
+    ],
+    "bin": "cotapdf.exe",
+    "shortcuts": [
+        [
+            "cotapdf.exe",
+            "Cota PDF"
+        ]
+    ],
+    "persist": [
+        "cota-settings.txt",
+        "cota-session.txt",
+        "cota-signed-ok.txt",
+        "cota-data"
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/robexe7/cotapdf/releases/download/v$version/CotaPDF-$version-portable-x64.exe#/cotapdf.exe"
+            },
+            "arm64": {
+                "url": "https://github.com/robexe7/cotapdf/releases/download/v$version/CotaPDF-$version-portable-arm64.exe#/cotapdf.exe"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

@@ -13,3 +13,4 @@
 *.exe   binary
 *.rgba  binary
 *.bmp   binary
+*.sh    text eol=lf

@@ -182,7 +182,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-0 libxcb-xkb1 libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            fonts-dejavu-core fonts-liberation xvfb openbox imagemagick xdotool xclip
+            fonts-dejavu-core fonts-liberation xvfb openbox imagemagick xdotool xclip rpm
 
       - name: Rust stable (x86_64)
         uses: dtolnay/rust-toolchain@stable
@@ -262,6 +262,10 @@ jobs:
             "$APPDIR" "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
           chmod +x "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
           ls -lh "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
+
+          # Package native .deb (Debian/Ubuntu) and .rpm (Fedora/openSUSE) from the same stripped binary
+          bash tools/linux/build-deb.sh "$VERSION" target/release/visor tools/icono_256.png dist-linux
+          bash tools/linux/build-rpm.sh "$VERSION" target/release/visor tools/icono_256.png dist-linux
 
       - name: Smoke test AppImage on Xvfb (launch + E2E interactions + screenshots)
         run: |
@@ -404,11 +408,19 @@ jobs:
           grep -q "es" dist-linux/fakehome/.config/cotapdf/settings.txt
           ls -lh dist-linux/smoke_shots/
 
-      - name: Upload Linux AppImage
+          # Verify the .deb package installs cleanly via apt and registers /usr/bin/cotapdf
+          sudo apt-get install -y "./dist-linux/cotapdf_${VERSION}_amd64.deb"
+          test -x /usr/bin/cotapdf
+          dpkg -s cotapdf
+
+      - name: Upload Linux packages (AppImage, DEB, RPM)
         uses: actions/upload-artifact@v4
         with:
           name: cota-linux-appimage
-          path: dist-linux/*.AppImage
+          path: |
+            dist-linux/*.AppImage
+            dist-linux/*.deb
+            dist-linux/*.rpm
           retention-days: 30
 
       - name: Upload Linux smoke test screenshots
@@ -479,6 +491,67 @@ jobs:
           path: CotaPDF.apk
           retention-days: 30
 
+  linux-repos:
+    name: Publish Linux APT & RPM Repos (gh-pages)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux DEB & RPM packages
+        uses: actions/download-artifact@v4
+        with:
+          name: cota-linux-appimage
+          path: dist-linux
+
+      - name: Install repository metadata & GPG tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils createrepo-c rpm gnupg
+
+      - name: Checkout existing gh-pages branch (or create new orphan branch)
+        run: |
+          set -euo pipefail
+          mkdir -p pages-work
+          cd pages-work
+          git init
+          git config user.name "Robexe"
+          git config user.email "254796564+robexe7@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch --depth=1 origin gh-pages
+            git checkout -B gh-pages origin/gh-pages
+          else
+            git checkout --orphan gh-pages
+          fi
+
+      - name: Build and GPG-sign APT & RPM repositories
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          REPO_BASE_URL: https://robexe7.github.io/cotapdf
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "Skipping gh-pages repo publish: GPG_PRIVATE_KEY secret is not configured yet."
+            exit 0
+          fi
+          DEB_FILE=$(ls dist-linux/cotapdf_*_amd64.deb | head -n1)
+          RPM_FILE=$(ls dist-linux/cotapdf-*.x86_64.rpm | head -n1)
+          bash tools/linux/publish-repos.sh "$DEB_FILE" "$RPM_FILE" pages-work
+
+          cd pages-work
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No repository changes to publish."
+          else
+            git commit -m "Publish APT & RPM repos for ${{ github.ref_name }}"
+            git push origin gh-pages
+          fi
+
   publicar:
     name: Borrador de Release
     if: startsWith(github.ref, 'refs/tags/v')
@@ -486,6 +559,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -503,12 +578,82 @@ jobs:
         with:
           name: cota-android-release
           path: dist/android
+
+      - name: Stage release assets and generate SHA256SUMS.txt (+ GPG signature)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          cp dist/win/*.exe dist/macos/*.dmg dist/linux/*.AppImage dist/linux/*.deb dist/linux/*.rpm dist/android/CotaPDF.apk dist/release/
+
+          (
+            cd dist/release
+            LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt
+            mv ../SHA256SUMS.txt SHA256SUMS.txt
+          )
+          cat dist/release/SHA256SUMS.txt
+
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            export GNUPGHOME="$(mktemp -d)"
+            chmod 700 "$GNUPGHOME"
+            trap 'rm -rf "$GNUPGHOME"' EXIT
+            if printf '%s' "$GPG_PRIVATE_KEY" | grep -q "BEGIN PGP PRIVATE KEY BLOCK"; then
+              printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            else
+              printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+            fi
+            KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+            if [ -n "${GPG_PASSPHRASE:-}" ]; then
+              printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+                --local-user "$KEY_FPR" --armor --detach-sign \
+                --output dist/release/SHA256SUMS.txt.asc dist/release/SHA256SUMS.txt
+            else
+              gpg --batch --yes --pinentry-mode loopback \
+                --local-user "$KEY_FPR" --armor --detach-sign \
+                --output dist/release/SHA256SUMS.txt.asc dist/release/SHA256SUMS.txt
+            fi
+            gpg --verify dist/release/SHA256SUMS.txt.asc dist/release/SHA256SUMS.txt
+          fi
+
+      - name: Generate GitHub Artifact Attestations (SLSA Build Provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/release/*.exe
+            dist/release/*.dmg
+            dist/release/*.AppImage
+            dist/release/*.deb
+            dist/release/*.rpm
+            dist/release/*.apk
+            dist/release/SHA256SUMS.txt
+
       - name: Crear borrador en Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/win/*.exe dist/macos/*.dmg dist/linux/*.AppImage dist/android/CotaPDF.apk \
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "Windows 10/11 installer & standalone portable .exe (x64 & ARM64), macOS Universal (Apple Silicon + Intel), Linux x86_64 (AppImage, DEB, RPM + signed APT/RPM repos), and signed Android APK (arm64)."
+            echo ""
+            echo "### Verification"
+            echo ""
+            echo "- **GitHub Build Provenance Attestation:** \`gh attestation verify <asset> --repo ${{ github.repository }}\`"
+            echo "- **SHA-256 Checksums:** \`sha256sum -c --ignore-missing SHA256SUMS.txt\`"
+            if [ -f dist/release/SHA256SUMS.txt.asc ]; then
+              echo "- **GPG Signature:** \`gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt\` (public key: https://robexe7.github.io/cotapdf/gpg.key)"
+            fi
+            echo ""
+            echo '```text'
+            cat dist/release/SHA256SUMS.txt
+            echo '```'
+          } > "$NOTES_FILE"
+
+          gh release create "${{ github.ref_name }}" dist/release/* \
             --repo "${{ github.repository }}" \
             --draft \
             --title "Cota PDF ${{ github.ref_name }}" \
-            --notes "Windows 10/11 installer & standalone portable .exe (x64 & ARM64), macOS Universal (Apple Silicon + Intel), Linux x86_64 AppImage, and signed Android APK (arm64)."
+            --notes-file "$NOTES_FILE"
+          rm -f "$NOTES_FILE"

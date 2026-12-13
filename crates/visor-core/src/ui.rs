@@ -879,10 +879,18 @@ pub const COVER_PALETTE: [(u32, [f32; 3]); 4] = [
 /// desktop text markups, freehand pen, geometric shapes, and cover boxes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnnotStyle {
-    /// Active `0xRRGGBB` color for text markups (default Yellow `#FCD34D`).
-    pub markup_color: u32,
-    /// Continuous thickness multiplier (`0.5..=2.5`) for underline / strikeout.
-    pub markup_width_scale: f64,
+    /// Independent `0xRRGGBB` color for Highlight (default Yellow `#FCD34D`).
+    pub highlight_color: u32,
+    /// Continuous freehand highlighter stroke width in PDF points (`4.0..=36.0`, default `14.0`).
+    pub highlight_width_pt: f64,
+    /// Independent `0xRRGGBB` color for Underline (default Blue `#60A5FA`).
+    pub underline_color: u32,
+    /// Continuous thickness multiplier (`0.5..=3.0`, default `1.0`) for Underline.
+    pub underline_width_scale: f64,
+    /// Independent `0xRRGGBB` color for Strikethrough (default Red `#F87171`).
+    pub strikeout_color: u32,
+    /// Continuous thickness multiplier (`0.5..=3.0`, default `1.0`) for Strikethrough.
+    pub strikeout_width_scale: f64,
     /// Active `0xRRGGBB` color for pen & shapes (default Red `#F87171`).
     pub draw_color: u32,
     /// Continuous stroke width in PDF points (`0.5..=12.0`) for pen & shapes.
@@ -894,8 +902,12 @@ pub struct AnnotStyle {
 impl Default for AnnotStyle {
     fn default() -> Self {
         Self {
-            markup_color: ANNOT_PALETTE[0].hex,
-            markup_width_scale: 1.05,
+            highlight_color: ANNOT_PALETTE[0].hex,
+            highlight_width_pt: 14.0,
+            underline_color: ANNOT_PALETTE[3].hex,
+            underline_width_scale: 1.0,
+            strikeout_color: ANNOT_PALETTE[5].hex,
+            strikeout_width_scale: 1.0,
             draw_color: ANNOT_PALETTE[5].hex,
             draw_width_pt: 2.0,
             cover_color: COVER_PALETTE[0].0,
@@ -909,25 +921,34 @@ pub const MARKUP_WIDTH_PRESETS: [f64; 3] = [0.7, 1.05, 1.75];
 pub const DRAW_WIDTH_PRESETS: [f64; 3] = [1.1, 2.0, 3.8];
 
 impl AnnotStyle {
-    pub fn markup_highlight_rgb(self) -> [f32; 3] {
-        if let Some(p) = ANNOT_PALETTE.iter().find(|p| p.hex == self.markup_color) {
+    fn palette_highlight_rgb(hex: u32) -> [f32; 3] {
+        if let Some(p) = ANNOT_PALETTE.iter().find(|p| p.hex == hex) {
             return p.highlight;
         }
-        u32_to_rgb_f32(self.markup_color)
+        u32_to_rgb_f32(hex)
     }
 
-    pub fn markup_stroke_rgb(self) -> [f32; 3] {
-        if let Some(p) = ANNOT_PALETTE.iter().find(|p| p.hex == self.markup_color) {
+    fn palette_stroke_rgb(hex: u32) -> [f32; 3] {
+        if let Some(p) = ANNOT_PALETTE.iter().find(|p| p.hex == hex) {
             return p.stroke;
         }
-        u32_to_rgb_f32(self.markup_color)
+        u32_to_rgb_f32(hex)
+    }
+
+    pub fn highlight_rgb(self) -> [f32; 3] {
+        Self::palette_highlight_rgb(self.highlight_color)
+    }
+
+    pub fn underline_rgb(self) -> [f32; 3] {
+        Self::palette_stroke_rgb(self.underline_color)
+    }
+
+    pub fn strikeout_rgb(self) -> [f32; 3] {
+        Self::palette_stroke_rgb(self.strikeout_color)
     }
 
     pub fn draw_stroke_rgb(self) -> [f32; 3] {
-        if let Some(p) = ANNOT_PALETTE.iter().find(|p| p.hex == self.draw_color) {
-            return p.stroke;
-        }
-        u32_to_rgb_f32(self.draw_color)
+        Self::palette_stroke_rgb(self.draw_color)
     }
 
     pub fn cover_rgb(self) -> (u32, [f32; 3]) {
@@ -937,10 +958,95 @@ impl AnnotStyle {
         (self.cover_color, u32_to_rgb_f32(self.cover_color))
     }
 
+    pub fn color_for(self, target: StyleTarget) -> u32 {
+        match target {
+            StyleTarget::Highlight => self.highlight_color,
+            StyleTarget::Underline => self.underline_color,
+            StyleTarget::StrikeOut => self.strikeout_color,
+            StyleTarget::Draw => self.draw_color,
+            StyleTarget::Cover => self.cover_color,
+        }
+    }
+
+    pub fn set_color_for(&mut self, target: StyleTarget, col: u32) {
+        match target {
+            StyleTarget::Highlight => self.highlight_color = col,
+            StyleTarget::Underline => self.underline_color = col,
+            StyleTarget::StrikeOut => self.strikeout_color = col,
+            StyleTarget::Draw => self.draw_color = col,
+            StyleTarget::Cover => self.cover_color = col,
+        }
+    }
+
+    /// Normalized `[0.0, 1.0]` slider position for `target`'s thickness meter.
+    pub fn width_t_for(self, target: StyleTarget) -> f32 {
+        match target {
+            StyleTarget::Highlight => ((self.highlight_width_pt - 4.0) / 32.0).clamp(0.0, 1.0) as f32,
+            StyleTarget::Underline => ((self.underline_width_scale - 0.5) / 2.5).clamp(0.0, 1.0) as f32,
+            StyleTarget::StrikeOut => ((self.strikeout_width_scale - 0.5) / 2.5).clamp(0.0, 1.0) as f32,
+            StyleTarget::Draw => ((self.draw_width_pt - 0.5) / 11.5).clamp(0.0, 1.0) as f32,
+            StyleTarget::Cover => 0.0,
+        }
+    }
+
+    /// Updates `target`'s thickness from normalized slider position `t in 0.0..=1.0`.
+    pub fn set_width_t_for(&mut self, target: StyleTarget, t: f32) {
+        let t = t.clamp(0.0, 1.0) as f64;
+        match target {
+            StyleTarget::Highlight => {
+                self.highlight_width_pt = ((4.0 + t * 32.0) * 2.0).round() / 2.0;
+            }
+            StyleTarget::Underline => {
+                self.underline_width_scale = ((0.5 + t * 2.5) * 20.0).round() / 20.0;
+            }
+            StyleTarget::StrikeOut => {
+                self.strikeout_width_scale = ((0.5 + t * 2.5) * 20.0).round() / 20.0;
+            }
+            StyleTarget::Draw => {
+                self.draw_width_pt = ((0.5 + t * 11.5) * 10.0).round() / 10.0;
+            }
+            StyleTarget::Cover => {}
+        }
+    }
+
+    /// Increments or decrements `target`'s thickness by one clean step (`delta` > 0 or < 0).
+    pub fn step_width(&mut self, target: StyleTarget, delta: f64) {
+        let dir = if delta >= 0.0 { 1.0 } else { -1.0 };
+        match target {
+            StyleTarget::Highlight => {
+                self.highlight_width_pt = (self.highlight_width_pt + dir * 2.0).clamp(4.0, 36.0);
+            }
+            StyleTarget::Underline => {
+                self.underline_width_scale = ((self.underline_width_scale + dir * 0.2) * 20.0).round() / 20.0;
+                self.underline_width_scale = self.underline_width_scale.clamp(0.5, 3.0);
+            }
+            StyleTarget::StrikeOut => {
+                self.strikeout_width_scale = ((self.strikeout_width_scale + dir * 0.2) * 20.0).round() / 20.0;
+                self.strikeout_width_scale = self.strikeout_width_scale.clamp(0.5, 3.0);
+            }
+            StyleTarget::Draw => {
+                self.draw_width_pt = ((self.draw_width_pt + dir * 0.5) * 10.0).round() / 10.0;
+                self.draw_width_pt = self.draw_width_pt.clamp(0.5, 12.0);
+            }
+            StyleTarget::Cover => {}
+        }
+    }
+
+    /// Formatted value label for `target`'s thickness meter (e.g. `"14 pt"`, `"1.2×"`, `"2.0 pt"`).
+    pub fn width_label_for(self, target: StyleTarget) -> String {
+        match target {
+            StyleTarget::Highlight => format!("{:.0} pt", self.highlight_width_pt),
+            StyleTarget::Underline => format!("{:.1}×", self.underline_width_scale),
+            StyleTarget::StrikeOut => format!("{:.1}×", self.strikeout_width_scale),
+            StyleTarget::Draw => format!("{:.1} pt", self.draw_width_pt),
+            StyleTarget::Cover => String::new(),
+        }
+    }
+
     pub fn markup_width_preset(self) -> Option<usize> {
         MARKUP_WIDTH_PRESETS
             .iter()
-            .position(|&w| (w - self.markup_width_scale).abs() < 0.08)
+            .position(|&w| (w - self.underline_width_scale).abs() < 0.08)
     }
 
     pub fn draw_width_preset(self) -> Option<usize> {
@@ -1266,7 +1372,11 @@ impl ActionBar {
             if let Some(col) = swatch(*a, self.style) {
                 let s = (10.0 * scale) as i32;
                 let yy = (r.1 + r.3) / 2 - s / 2;
-                let ws = self.style.map(|st| st.markup_width_scale).unwrap_or(1.05);
+                let ws = match a {
+                    SelAction::Underline => self.style.map(|st| st.underline_width_scale).unwrap_or(1.0),
+                    SelAction::StrikeOut => self.style.map(|st| st.strikeout_width_scale).unwrap_or(1.0),
+                    _ => 1.0,
+                };
                 let lt = ((2.2 * ws as f32) * scale).round().clamp(1.0, 5.0 * scale) as i32;
                 match a {
                     SelAction::Highlight => cv.rrect(tx, yy as f32, tx + s as f32, (yy + s) as f32, 2.5 * scale, col),
@@ -1288,7 +1398,7 @@ impl ActionBar {
                 let sx = (last_col.2 + first_w.0) / 2;
                 cv.fill(sx, last_col.1 + (4.0 * scale) as i32, sx + 1, last_col.3 - (4.0 * scale) as i32, EDGE);
             }
-            let is_custom = !ANNOT_PALETTE.iter().any(|p| p.hex == style.markup_color);
+            let is_custom = !ANNOT_PALETTE.iter().any(|p| p.hex == style.highlight_color);
             for &(act, r) in &self.style_items {
                 let over = hit == Some(act);
                 let cx = (r.0 + r.2) as f32 * 0.5;
@@ -1296,7 +1406,7 @@ impl ActionBar {
                 match act {
                     SelAction::SetColor(idx) => {
                         let hex = ANNOT_PALETTE[idx].hex;
-                        let active = style.markup_color == hex;
+                        let active = style.highlight_color == hex;
                         if active {
                             cv.circle(cx, cy, 8.2 * scale, 0xFFFFFF);
                             cv.circle(cx, cy, 6.7 * scale, BG);
@@ -1316,7 +1426,7 @@ impl ActionBar {
                         }
                         draw_color_wheel_icon(cv, cx, cy, 6.4 * scale);
                         if is_custom {
-                            cv.circle(cx, cy, 2.7 * scale, style.markup_color);
+                            cv.circle(cx, cy, 2.7 * scale, style.highlight_color);
                         }
                     }
                     SelAction::SetWidth(wi) => {
@@ -1367,7 +1477,9 @@ impl ActionBar {
 fn swatch(a: SelAction, style: Option<AnnotStyle>) -> Option<u32> {
     if let Some(st) = style {
         return match a {
-            SelAction::Highlight | SelAction::Underline | SelAction::StrikeOut => Some(st.markup_color),
+            SelAction::Highlight => Some(st.highlight_color),
+            SelAction::Underline => Some(st.underline_color),
+            SelAction::StrikeOut => Some(st.strikeout_color),
             _ => None,
         };
     }
@@ -1379,18 +1491,22 @@ fn swatch(a: SelAction, style: Option<AnnotStyle>) -> Option<u32> {
     }
 }
 
-/// Hit result for the floating drawing style bar (shown when Pen, Rect, Ellipse,
-/// Arrow, or Cover is active).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Hit result for the floating contextual style bar (Highlight, Underline,
+/// StrikeOut, Pen, Shapes, or Cover).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StyleHit {
     Color(usize),
     CustomColor,
-    Width(usize),
+    WidthDec,
+    WidthInc,
+    WidthSlider(f32),
 }
 
-/// Floating contextual pill for choosing drawing color and stroke thickness.
+/// Floating contextual pill for choosing per-tool color and continuous value-based thickness.
 pub struct StyleBar {
     pub rect: IRect,
+    pub target: StyleTarget,
+    pub width_track: Option<IRect>,
     items: Vec<(StyleHit, IRect)>,
 }
 
@@ -1400,17 +1516,27 @@ impl StyleBar {
         x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
     }
 
+    pub fn width_t_at(&self, x: f64) -> Option<f32> {
+        let tr = self.width_track?;
+        Some(((x as f32 - tr.0 as f32) / (tr.2 - tr.0).max(1) as f32).clamp(0.0, 1.0))
+    }
+
     pub fn hit(&self, x: f64, y: f64) -> Option<StyleHit> {
-        let (x, y) = (x as i32, y as i32);
+        let (xi, yi) = (x as i32, y as i32);
+        if let Some(tr) = self.width_track {
+            if xi >= tr.0 - 4 && xi < tr.2 + 4 && yi >= tr.1 && yi < tr.3 {
+                let t = ((x as f32 - tr.0 as f32) / (tr.2 - tr.0).max(1) as f32).clamp(0.0, 1.0);
+                return Some(StyleHit::WidthSlider(t));
+            }
+        }
         self.items
             .iter()
-            .find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .find(|(_, r)| xi >= r.0 && xi < r.2 && yi >= r.1 && yi < r.3)
             .map(|(h, _)| *h)
     }
 }
 
-/// Draws a sleek floating style pill centered at the top of the document canvas
-/// for selecting annotation color (presets + HSV/HEX wheel) and stroke width.
+/// Backwards-compatible wrapper for drawing `StyleBar` in `Draw` or `Cover` mode.
 pub fn draw_style_bar(
     cv: &mut Canvas,
     text: &mut Text,
@@ -1419,20 +1545,37 @@ pub fn draw_style_bar(
     mouse: Option<(f64, f64)>,
     scale: f32,
 ) -> StyleBar {
+    let target = if cover_mode { StyleTarget::Cover } else { StyleTarget::Draw };
+    draw_style_bar_for(cv, text, style, target, mouse, scale)
+}
+
+/// Draws a sleek floating style pill centered at the top of the document canvas
+/// for selecting an individual tool's color (presets + HSV/HEX wheel) and
+/// continuous value-based thickness meter (`−` | slider | live value | `+`).
+pub fn draw_style_bar_for(
+    cv: &mut Canvas,
+    text: &mut Text,
+    style: AnnotStyle,
+    target: StyleTarget,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> StyleBar {
+    let cover_mode = target == StyleTarget::Cover;
     let colors: Vec<u32> = if cover_mode {
         COVER_PALETTE.iter().map(|(h, _)| *h).collect()
     } else {
         ANNOT_PALETTE.iter().map(|c| c.hex).collect()
     };
-    let active_hex = if cover_mode { style.cover_color } else { style.draw_color };
+    let active_hex = style.color_for(target);
     let is_custom = !colors.contains(&active_hex);
     let pad = (8.0 * scale) as i32;
     let dot_step = (26.0 * scale) as i32;
     let sep_w = if cover_mode { 0 } else { (14.0 * scale) as i32 };
-    let wbtn = if cover_mode { 0 } else { (28.0 * scale) as i32 };
-    let val_w = if cover_mode { 0 } else { (42.0 * scale) as i32 };
+    let step_btn = if cover_mode { 0 } else { (24.0 * scale) as i32 };
+    let slider_w = if cover_mode { 0 } else { (92.0 * scale) as i32 };
+    let val_w = if cover_mode { 0 } else { (44.0 * scale) as i32 };
     let h = (36.0 * scale) as i32;
-    let w = pad * 2 + (colors.len() as i32 + 1) * dot_step + sep_w + 3 * wbtn + val_w;
+    let w = pad * 2 + (colors.len() as i32 + 1) * dot_step + sep_w + step_btn * 2 + slider_w + val_w;
     let x0 = ((cv.w as i32 - w) / 2).max(8);
     let y0 = (10.0 * scale) as i32;
     let rect = (x0, y0, x0 + w, y0 + h);
@@ -1485,48 +1628,56 @@ pub fn draw_style_bar(
         x += dot_step;
     }
 
+    let mut width_track = None;
     if !cover_mode {
         let sx = x + sep_w / 2;
         cv.fill(sx, y0 + (8.0 * scale) as i32, sx + 1, y0 + h - (8.0 * scale) as i32, EDGE);
         x += sep_w;
-        for wi in 0..3 {
-            let r = (x, y0 + (4.0 * scale) as i32, x + wbtn, y0 + h - (4.0 * scale) as i32);
-            let over = mouse.is_some_and(|(mx, my)| {
-                let (mx, my) = (mx as i32, my as i32);
-                mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
-            });
-            let active = style.draw_width_preset() == Some(wi);
-            if active {
-                cv.rrect_framed(
-                    r.0 as f32 + 1.0,
-                    r.1 as f32 + 1.0,
-                    r.2 as f32 - 1.0,
-                    r.3 as f32 - 1.0,
-                    6.0 * scale,
-                    ACTIVE_BG,
-                    ACTIVE_BORDER,
-                );
-            } else if over {
-                cv.rrect(
-                    r.0 as f32 + 1.0,
-                    r.1 as f32 + 1.0,
-                    r.2 as f32 - 1.0,
-                    r.3 as f32 - 1.0,
-                    6.0 * scale,
-                    HOVER,
-                );
-            }
-            let cx = (r.0 + r.2) as f32 * 0.5;
-            let dot_r = match wi {
-                0 => 2.2 * scale,
-                1 => 3.6 * scale,
-                _ => 5.2 * scale,
-            };
-            cv.circle(cx, cy, dot_r, if active { ACTIVE_ICON } else { TEXT });
-            items.push((StyleHit::Width(wi), r));
-            x += wbtn;
+
+        // `−` step button.
+        let r_dec = (x, y0 + (4.0 * scale) as i32, x + step_btn, y0 + h - (4.0 * scale) as i32);
+        let over_dec = mouse.is_some_and(|(mx, my)| {
+            let (mx, my) = (mx as i32, my as i32);
+            mx >= r_dec.0 && mx < r_dec.2 && my >= r_dec.1 && my < r_dec.3
+        });
+        if over_dec {
+            cv.rrect(r_dec.0 as f32 + 1.0, r_dec.1 as f32 + 1.0, r_dec.2 as f32 - 1.0, r_dec.3 as f32 - 1.0, 6.0 * scale, HOVER);
         }
-        // Width readout pill (clickable to open the custom color & fine width slider popover).
+        let dcx = (r_dec.0 + r_dec.2) as f32 * 0.5;
+        draw_stroke(cv, &[(dcx - 4.0 * scale, cy), (dcx + 4.0 * scale, cy)], (1.5 * scale).max(1.2), TEXT);
+        items.push((StyleHit::WidthDec, r_dec));
+        x += step_btn;
+
+        // Continuous draggable thickness meter track.
+        let pad_s = (6.0 * scale) as i32;
+        let tr = (x + pad_s, y0 + (4.0 * scale) as i32, x + slider_w - pad_s, y0 + h - (4.0 * scale) as i32);
+        let t = style.width_t_for(target);
+        let bar_h = 3.5 * scale;
+        cv.rrect(tr.0 as f32, cy - bar_h * 0.5, tr.2 as f32, cy + bar_h * 0.5, bar_h * 0.5, 0x323846);
+        let kx = tr.0 as f32 + t * (tr.2 - tr.0) as f32;
+        cv.rrect(tr.0 as f32, cy - bar_h * 0.5, kx, cy + bar_h * 0.5, bar_h * 0.5, ACCENT);
+        cv.circle(kx, cy, 5.5 * scale, 0xFFFFFF);
+        cv.circle(kx, cy, 3.2 * scale, ACCENT);
+        width_track = Some(tr);
+        x += slider_w;
+
+        // `+` step button.
+        let r_inc = (x, y0 + (4.0 * scale) as i32, x + step_btn, y0 + h - (4.0 * scale) as i32);
+        let over_inc = mouse.is_some_and(|(mx, my)| {
+            let (mx, my) = (mx as i32, my as i32);
+            mx >= r_inc.0 && mx < r_inc.2 && my >= r_inc.1 && my < r_inc.3
+        });
+        if over_inc {
+            cv.rrect(r_inc.0 as f32 + 1.0, r_inc.1 as f32 + 1.0, r_inc.2 as f32 - 1.0, r_inc.3 as f32 - 1.0, 6.0 * scale, HOVER);
+        }
+        let icx = (r_inc.0 + r_inc.2) as f32 * 0.5;
+        let pw = (1.5 * scale).max(1.2);
+        draw_stroke(cv, &[(icx - 4.0 * scale, cy), (icx + 4.0 * scale, cy)], pw, TEXT);
+        draw_stroke(cv, &[(icx, cy - 4.0 * scale), (icx, cy + 4.0 * scale)], pw, TEXT);
+        items.push((StyleHit::WidthInc, r_inc));
+        x += step_btn;
+
+        // Live exact value readout pill (clickable to open full custom color & slider popover).
         let vr = (x + (2.0 * scale) as i32, y0 + (4.0 * scale) as i32, x + val_w, y0 + h - (4.0 * scale) as i32);
         let over_v = mouse.is_some_and(|(mx, my)| {
             let (mx, my) = (mx as i32, my as i32);
@@ -1535,20 +1686,22 @@ pub fn draw_style_bar(
         if over_v {
             cv.rrect(vr.0 as f32, vr.1 as f32, vr.2 as f32, vr.3 as f32, 6.0 * scale, HOVER);
         }
-        let lbl = format!("{:.1}pt", style.draw_width_pt);
+        let lbl = style.width_label_for(target);
         let sz = 11.0 * scale;
         let lw = text.width(&lbl, sz);
-        text.draw(cv, (vr.0 + vr.2) as f32 * 0.5 - lw * 0.5, cy + sz * 0.35, &lbl, sz, DIM);
+        text.draw(cv, (vr.0 + vr.2) as f32 * 0.5 - lw * 0.5, cy + sz * 0.35, &lbl, sz, TEXT);
         items.push((StyleHit::CustomColor, vr));
     }
 
-    StyleBar { rect, items }
+    StyleBar { rect, target, width_track, items }
 }
 
-/// Target category edited by the custom HSV / HEX color & width popover.
+/// Target category edited by the floating style bar and custom HSV / HEX popover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StyleTarget {
-    Markup,
+    Highlight,
+    Underline,
+    StrikeOut,
     Draw,
     Cover,
 }
@@ -1872,24 +2025,11 @@ pub fn draw_color_picker(
     let width_rect = if has_width {
         let wy0 = hex_y + hex_h + gap;
         cv.fill(x0 + pad, wy0, x0 + w - pad, wy0 + 1, EDGE);
-        let (label, val_txt, t) = match picker.target {
-            StyleTarget::Markup => {
-                let t = ((style.markup_width_scale - 0.5) / 2.0).clamp(0.0, 1.0) as f32;
-                (
-                    pick("Thickness", "Grosor", "Stärke", "Épaisseur", "Espessura", "Spessore"),
-                    format!("{:.1}×", style.markup_width_scale),
-                    t,
-                )
-            }
-            _ => {
-                let t = ((style.draw_width_pt - 0.5) / 11.5).clamp(0.0, 1.0) as f32;
-                (
-                    pick("Stroke width", "Grosor", "Strichstärke", "Épaisseur", "Espessura", "Spessore"),
-                    format!("{:.1} pt", style.draw_width_pt),
-                    t,
-                )
-            }
-        };
+        let (label, val_txt, t) = (
+            pick("Thickness", "Grosor", "Stärke", "Épaisseur", "Espessura", "Spessore"),
+            style.width_label_for(picker.target),
+            style.width_t_for(picker.target),
+        );
         let lsz = 11.5 * scale;
         let ly = wy0 as f32 + 16.0 * scale;
         text.draw(cv, (x0 + pad) as f32, ly, label, lsz, DIM);
@@ -2112,6 +2252,14 @@ pub fn draw_rgba_preview(
 pub enum EditorAction {
     Apply,
     Cancel,
+    /// Step font size down (`−`).
+    Smaller,
+    /// Step font size up (`+`).
+    Bigger,
+    /// Open the numeric font-size dropdown (`12 pt ▾`).
+    SizeMenu,
+    /// Toggle bold (`B`).
+    Bold,
 }
 
 /// Dónde quedó dibujado un campo de edición: para saber en qué letra cae
@@ -2120,6 +2268,8 @@ pub enum EditorAction {
 pub struct EditorBox {
     /// Recuadro (x0, y0, x1, y1) en pantalla.
     pub rect: (i32, i32, i32, i32),
+    /// Bounding rectangle of the bottom action/typography bar.
+    bar_rect: IRect,
     /// Dónde empieza el texto, tamaño de letra y distancia entre líneas.
     x: f32,
     top: f32,
@@ -2127,12 +2277,25 @@ pub struct EditorBox {
     lead: f32,
     apply_rect: IRect,
     cancel_rect: IRect,
+    smaller_rect: Option<IRect>,
+    size_rect: Option<IRect>,
+    bigger_rect: Option<IRect>,
+    bold_rect: Option<IRect>,
 }
 
 impl EditorBox {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         let (x, y) = (x as i32, y as i32);
         x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    pub fn bar_contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.bar_rect.0 && x < self.bar_rect.2 && y >= self.bar_rect.1 && y < self.bar_rect.3
+    }
+
+    pub fn size_rect(&self) -> Option<IRect> {
+        self.size_rect
     }
 
     pub fn hit_action(&self, x: f64, y: f64) -> Option<EditorAction> {
@@ -2142,6 +2305,14 @@ impl EditorBox {
             Some(EditorAction::Apply)
         } else if in_r(self.cancel_rect) {
             Some(EditorAction::Cancel)
+        } else if self.smaller_rect.is_some_and(in_r) {
+            Some(EditorAction::Smaller)
+        } else if self.size_rect.is_some_and(in_r) {
+            Some(EditorAction::SizeMenu)
+        } else if self.bigger_rect.is_some_and(in_r) {
+            Some(EditorAction::Bigger)
+        } else if self.bold_rect.is_some_and(in_r) {
+            Some(EditorAction::Bold)
         } else {
             None
         }
@@ -2190,9 +2361,50 @@ pub fn draw_inline_editor_at(
     hint: &str,
     scale: f32,
 ) -> EditorBox {
-    // Letra parecida a la del documento (con un mínimo legible).
+    draw_inline_editor_styled(cv, text, sel, value, cursor, selection, hint, None, None, None, scale)
+}
+
+/// Backwards-compatible helper for inline editors with font size + bold controls.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_inline_editor_sized(
+    cv: &mut Canvas,
+    text: &mut Text,
+    sel: (f64, f64, f64, f64),
+    value: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    hint: &str,
+    style: Option<(&str, bool)>,
+    scale: f32,
+) -> EditorBox {
+    draw_inline_editor_styled(cv, text, sel, value, cursor, selection, hint, style, None, None, scale)
+}
+
+/// Draws the inline text editor with an optional crisp typography bar
+/// (`[ Apply ] [ Cancel ] | [ − | 12 pt ▾ | + ] | [ B ]`), live true-scale
+/// font preview (`live_px`), and hover highlights (`mouse`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_inline_editor_styled(
+    cv: &mut Canvas,
+    text: &mut Text,
+    sel: (f64, f64, f64, f64),
+    value: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    hint: &str,
+    style: Option<(&str, bool)>,
+    live_px: Option<f32>,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> EditorBox {
+    let size_label = style.map(|s| s.0);
+    let bold_on = style.is_some_and(|s| s.1);
     let line_h = (sel.3 - sel.1) as f32;
-    let size = (line_h * 0.62).clamp(13.0 * scale, 40.0 * scale);
+    // Use true scaled font size when provided so changing 8pt -> 12pt -> 24pt scales live!
+    let size = match live_px {
+        Some(px) => px.clamp(8.0 * scale, 88.0 * scale),
+        None => (line_h * 0.62).clamp(13.0 * scale, 40.0 * scale),
+    };
     let pad = 6.0 * scale;
     let lines: Vec<&str> = value.split('\n').collect();
     let lead = size * 1.3;
@@ -2202,7 +2414,7 @@ pub fn draw_inline_editor_at(
     let w = (tw + 3.0 * pad)
         .max((sel.2 - sel.0) as f32 + 2.0 * pad)
         .max(160.0 * scale);
-    let one = (size * 1.5).max(line_h + 2.0 * pad);
+    let one = (size * 1.48).max(line_h + 2.0 * pad);
     let h = one + lead * (lines.len() - 1) as f32;
     let (bx0, by0, bx1, by1) = (x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32);
     let b = (2.0 * scale).max(1.0) as i32;
@@ -2218,18 +2430,17 @@ pub fn draw_inline_editor_at(
     cv.rrect((bx0 - b) as f32, (by0 - b) as f32, (bx1 + b) as f32, (by1 + b) as f32, 6.0 * scale, ACCENT);
     cv.rrect(bx0 as f32, by0 as f32, bx1 as f32, by1 as f32, 4.5 * scale, 0xFFFFFF);
     let first_base = y0 + one / 2.0 + size * 0.36;
-    // Línea y columna del cursor.
+    // Line and column of cursor.
     let cursor = cursor.min(value.len());
     let before = &value[..cursor];
     let cl = before.matches('\n').count();
     let col = &before[before.rfind('\n').map(|p| p + 1).unwrap_or(0)..];
-    // Selección resaltada, línea a línea.
+    // Highlighted selection per line.
     if let Some((a, b)) = selection {
         let mut start = 0usize;
         for (i, l) in lines.iter().enumerate() {
             let end = start + l.len();
             let (s0, s1) = (a.max(start), b.min(end));
-            // También el salto de línea seleccionado (un poquito de ancho).
             let nl = b > end && a <= end && i + 1 < lines.len();
             if s0 < s1 || nl {
                 let xa = x0 + pad + text.width(&l[..s0.min(end).max(start) - start], size);
@@ -2242,6 +2453,9 @@ pub fn draw_inline_editor_at(
     }
     for (i, l) in lines.iter().enumerate() {
         text.draw(cv, x0 + pad, first_base + lead * i as f32, l, size, 0x111111);
+        if bold_on {
+            text.draw(cv, x0 + pad + (size * 0.055).max(0.8), first_base + lead * i as f32, l, size, 0x111111);
+        }
     }
     let base = first_base + lead * cl as f32;
     let cx = x0 + pad + text.width(col, size);
@@ -2252,53 +2466,372 @@ pub fn draw_inline_editor_at(
         (base + size * 0.2) as i32,
         ACCENT,
     );
-    // Compact modern action bar underneath: Apply + Cancel buttons + concise hint.
+
+    // Compact modern floating bar underneath:
+    //   [ Apply ] [ Cancel ]  |  [ − | 12 pt ▾ | + ]  |  [ B ]
     use crate::i18n::pick;
     let apply_lbl = pick("Apply", "Aplicar", "Anwenden", "Appliquer", "Aplicar", "Applica");
     let cancel_lbl = pick("Cancel", "Cancelar", "Abbrechen", "Annuler", "Cancelar", "Annulla");
-    let bsz = 11.5 * scale;
-    let bpad = (9.0 * scale) as i32;
+    let bsz = 12.0 * scale;
+    let bpad = (10.0 * scale) as i32;
     let aw = text.width(apply_lbl, bsz) as i32 + bpad * 2;
     let cw = text.width(cancel_lbl, bsz) as i32 + bpad * 2;
-    let hw = text.width(hint, bsz) as i32;
-    let bar_pad = (5.0 * scale) as i32;
-    let bar_h = (28.0 * scale) as i32;
+    // Keep the typography bar sleek & compact (omit verbose hint sentence when font controls are shown).
+    let show_hint = size_label.is_none() && !hint.is_empty();
+    let hw = if show_hint { text.width(hint, 11.5 * scale) as i32 } else { 0 };
+    let bar_pad = (6.0 * scale) as i32;
+    let bar_h = (34.0 * scale) as i32;
     let gap = (6.0 * scale) as i32;
-    let bar_w = bar_pad * 2 + aw + gap + cw + if hw > 0 { gap * 2 + hw } else { 0 };
-    let hy0 = (by1 + b + (6.0 * scale) as i32).min(cv.h as i32 - bar_h - 4);
+    let sep_w = (12.0 * scale) as i32;
+    let step_w = (26.0 * scale) as i32;
+    let pill_w = size_label
+        .map(|l| (text.width(l, bsz) as i32 + (26.0 * scale) as i32).max((64.0 * scale) as i32))
+        .unwrap_or(0);
+    let bold_w = (28.0 * scale) as i32;
+    let typo_w = if size_label.is_some() {
+        sep_w + step_w + pill_w + step_w + gap + bold_w
+    } else {
+        0
+    };
+    let bar_w = bar_pad * 2 + aw + gap + cw + typo_w + if hw > 0 { sep_w + hw + (4.0 * scale) as i32 } else { 0 };
+    // Place below the box, or flip cleanly above the box if near the bottom of the viewport.
+    let hy0 = if by1 + b + (6.0 * scale) as i32 + bar_h <= cv.h as i32 - 4 {
+        by1 + b + (6.0 * scale) as i32
+    } else {
+        (by0 - b - (6.0 * scale) as i32 - bar_h).max(4)
+    };
     let hx0 = (bx0 - b).clamp(4, (cv.w as i32 - bar_w - 4).max(4));
+    let bar_rect = (hx0, hy0, hx0 + bar_w, hy0 + bar_h);
+
     cv.rrect_framed(
         hx0 as f32,
         hy0 as f32,
         (hx0 + bar_w) as f32,
         (hy0 + bar_h) as f32,
-        7.0 * scale,
+        9.0 * scale,
         SURFACE_DARK,
         BORDER,
     );
+
+    let is_over = |r: IRect| {
+        mouse.is_some_and(|(mx, my)| {
+            let (ix, iy) = (mx as i32, my as i32);
+            ix >= r.0 && ix < r.2 && iy >= r.1 && iy < r.3
+        })
+    };
+
     let btn_y0 = hy0 + (4.0 * scale) as i32;
     let btn_y1 = hy0 + bar_h - (4.0 * scale) as i32;
-    let bbase = (btn_y0 + btn_y1) as f32 * 0.5 + bsz * 0.35;
+    let cy = (btn_y0 + btn_y1) as f32 * 0.5;
+    let bbase = cy + bsz * 0.35;
+
+    // Apply button
     let apply_rect = (hx0 + bar_pad, btn_y0, hx0 + bar_pad + aw, btn_y1);
-    cv.rrect(apply_rect.0 as f32, apply_rect.1 as f32, apply_rect.2 as f32, apply_rect.3 as f32, 5.0 * scale, ACCENT);
+    let apply_bg = if is_over(apply_rect) { 0x5E9BFF } else { ACCENT };
+    cv.rrect(apply_rect.0 as f32, apply_rect.1 as f32, apply_rect.2 as f32, apply_rect.3 as f32, 6.0 * scale, apply_bg);
     text.draw(cv, (apply_rect.0 + bpad) as f32, bbase, apply_lbl, bsz, 0xFFFFFF);
 
+    // Cancel button
     let cancel_rect = (apply_rect.2 + gap, btn_y0, apply_rect.2 + gap + cw, btn_y1);
-    cv.rrect(cancel_rect.0 as f32, cancel_rect.1 as f32, cancel_rect.2 as f32, cancel_rect.3 as f32, 5.0 * scale, BUTTON);
+    let cancel_bg = if is_over(cancel_rect) { HOVER } else { BUTTON };
+    cv.rrect(cancel_rect.0 as f32, cancel_rect.1 as f32, cancel_rect.2 as f32, cancel_rect.3 as f32, 6.0 * scale, cancel_bg);
     text.draw(cv, (cancel_rect.0 + bpad) as f32, bbase, cancel_lbl, bsz, TEXT);
 
-    if hw > 0 {
-        text.draw(cv, (cancel_rect.2 + gap * 2) as f32, bbase, hint, bsz, DIM);
+    let mut x = cancel_rect.2;
+    let (mut smaller_rect, mut size_rect, mut bigger_rect, mut bold_rect) = (None, None, None, None);
+
+    if let Some(lbl) = size_label {
+        // Subtle vertical divider
+        let sx = x + sep_w / 2;
+        cv.fill(sx, hy0 + (7.0 * scale) as i32, sx + 1, hy0 + bar_h - (7.0 * scale) as i32, EDGE);
+        x += sep_w;
+
+        // Unified dark rounded stepper + clickable numeric size dropdown: [ − | 12 pt ▾ | + ]
+        let grp_x0 = x;
+        let grp_x1 = x + step_w + pill_w + step_w;
+        let r_sm = (grp_x0, btn_y0, grp_x0 + step_w, btn_y1);
+        let r_sz = (r_sm.2, btn_y0, r_sm.2 + pill_w, btn_y1);
+        let r_bg = (r_sz.2, btn_y0, grp_x1, btn_y1);
+        let over_sz = is_over(r_sz);
+
+        cv.rrect_framed(
+            grp_x0 as f32,
+            btn_y0 as f32,
+            grp_x1 as f32,
+            btn_y1 as f32,
+            6.0 * scale,
+            0x14171D,
+            if over_sz { 0x5B9BFF } else { 0x333947 },
+        );
+
+        // '−' stepper button
+        if is_over(r_sm) {
+            cv.rrect(
+                r_sm.0 as f32 + 1.0,
+                r_sm.1 as f32 + 1.0,
+                r_sm.2 as f32,
+                r_sm.3 as f32 - 1.0,
+                5.0 * scale,
+                HOVER,
+            );
+        }
+        let sm_cx = (r_sm.0 + r_sm.2) as f32 * 0.5;
+        let lw_s = (1.5 * scale).max(1.2);
+        draw_stroke(cv, &[(sm_cx - 4.2 * scale, cy), (sm_cx + 4.2 * scale, cy)], lw_s, TEXT);
+        // Inner vertical hairline
+        cv.fill(r_sm.2, btn_y0 + (4.0 * scale) as i32, r_sm.2 + 1, btn_y1 - (4.0 * scale) as i32, 0x2B303B);
+
+        // Numeric size readout + dropdown chevron ("12 pt ▾")
+        if over_sz {
+            cv.fill(r_sz.0 + 1, r_sz.1 + 1, r_sz.2, r_sz.3 - 1, 0x222733);
+        }
+        let chev_space = 11.0 * scale;
+        let lw_txt = text.width(lbl, bsz);
+        let content_w = lw_txt + chev_space;
+        let tx = (r_sz.0 + r_sz.2) as f32 * 0.5 - content_w * 0.5;
+        text.draw(cv, tx, bbase, lbl, bsz, if over_sz { 0xFFFFFF } else { TEXT });
+        let chx = tx + lw_txt + 5.5 * scale;
+        let ch_k = 2.6 * scale;
+        draw_stroke(
+            cv,
+            &[(chx - ch_k, cy - ch_k * 0.35), (chx, cy + ch_k * 0.55), (chx + ch_k, cy - ch_k * 0.35)],
+            (1.3 * scale).max(1.0),
+            if over_sz { ACTIVE_ICON } else { DIM },
+        );
+
+        // Inner vertical hairline before '+'
+        cv.fill(r_sz.2, btn_y0 + (4.0 * scale) as i32, r_sz.2 + 1, btn_y1 - (4.0 * scale) as i32, 0x2B303B);
+
+        // '+' stepper button
+        if is_over(r_bg) {
+            cv.rrect(
+                r_bg.0 as f32 + 1.0,
+                r_bg.1 as f32 + 1.0,
+                r_bg.2 as f32 - 1.0,
+                r_bg.3 as f32 - 1.0,
+                5.0 * scale,
+                HOVER,
+            );
+        }
+        let bg_cx = (r_bg.0 + r_bg.2) as f32 * 0.5;
+        draw_stroke(cv, &[(bg_cx - 4.2 * scale, cy), (bg_cx + 4.2 * scale, cy)], lw_s, TEXT);
+        draw_stroke(cv, &[(bg_cx, cy - 4.2 * scale), (bg_cx, cy + 4.2 * scale)], lw_s, TEXT);
+
+        smaller_rect = Some(r_sm);
+        size_rect = Some(r_sz);
+        bigger_rect = Some(r_bg);
+
+        // Bold 'B' toggle button
+        let r_bd = (grp_x1 + gap, btn_y0, grp_x1 + gap + bold_w, btn_y1);
+        let over_bd = is_over(r_bd);
+        if bold_on {
+            cv.rrect_framed(
+                r_bd.0 as f32,
+                r_bd.1 as f32,
+                r_bd.2 as f32,
+                r_bd.3 as f32,
+                6.0 * scale,
+                ACTIVE_BG,
+                ACTIVE_BORDER,
+            );
+        } else {
+            cv.rrect_framed(
+                r_bd.0 as f32,
+                r_bd.1 as f32,
+                r_bd.2 as f32,
+                r_bd.3 as f32,
+                6.0 * scale,
+                if over_bd { HOVER } else { BUTTON },
+                0x333947,
+            );
+        }
+        let bc = if bold_on { ACTIVE_ICON } else { TEXT };
+        let bw_txt = text.width("B", bsz);
+        let btx = (r_bd.0 + r_bd.2) as f32 * 0.5 - bw_txt * 0.5 - 0.4 * scale;
+        text.draw(cv, btx, bbase, "B", bsz, bc);
+        text.draw(cv, btx + (0.9 * scale).max(1.0), bbase, "B", bsz, bc);
+        bold_rect = Some(r_bd);
+        x = r_bd.2;
     }
+
+    if hw > 0 {
+        let sx = x + sep_w / 2;
+        cv.fill(sx, hy0 + (7.0 * scale) as i32, sx + 1, hy0 + bar_h - (7.0 * scale) as i32, EDGE);
+        text.draw(cv, (x + sep_w) as f32, bbase, hint, 11.5 * scale, DIM);
+    }
+
     EditorBox {
         rect: (bx0 - b, by0 - b, bx1 + b, by1 + b),
+        bar_rect,
         x: x0 + pad,
-        // Cada línea "ocupa" desde media línea por encima de su base.
         top: first_base - size * 0.85 - (lead - size) / 2.0,
         size,
         lead,
         apply_rect,
         cancel_rect,
+        smaller_rect,
+        size_rect,
+        bigger_rect,
+        bold_rect,
+    }
+}
+
+/// Interactive hit results for the floating Text style bar (shown when `Tool::AddText` is armed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextStyleHit {
+    Smaller,
+    SizeMenu,
+    Bigger,
+    Bold,
+}
+
+/// Rendered floating typography bar shown at the top of the viewport while `AddText` is armed.
+pub struct TextStyleBar {
+    pub rect: IRect,
+    size_rect: IRect,
+    items: Vec<(TextStyleHit, IRect)>,
+}
+
+impl TextStyleBar {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    pub fn size_rect(&self) -> IRect {
+        self.size_rect
+    }
+
+    pub fn hit(&self, x: f64, y: f64) -> Option<TextStyleHit> {
+        let (x, y) = (x as i32, y as i32);
+        self.items
+            .iter()
+            .find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(h, _)| *h)
+    }
+}
+
+/// Draws the floating typography bar (`Text  [ − | 12 pt ▾ | + ]  [ B ]`) centered at
+/// the top of the viewport while `Tool::AddText` is armed before placing a text box.
+pub fn draw_text_style_bar(
+    cv: &mut Canvas,
+    text: &mut Text,
+    size_label: &str,
+    bold_on: bool,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> TextStyleBar {
+    use crate::i18n::pick;
+    let lbl_head = pick("Text", "Texto", "Text", "Texte", "Texto", "Testo");
+    let fsz = 12.0 * scale;
+    let pad = (10.0 * scale) as i32;
+    let gap = (8.0 * scale) as i32;
+    let head_w = text.width(lbl_head, fsz) as i32;
+    let step_w = (26.0 * scale) as i32;
+    let pill_w = (text.width(size_label, fsz) as i32 + (26.0 * scale) as i32).max((64.0 * scale) as i32);
+    let bold_w = (28.0 * scale) as i32;
+    let h = (36.0 * scale) as i32;
+    let w = pad * 2 + head_w + gap + step_w + pill_w + step_w + gap + bold_w;
+    let x0 = ((cv.w as i32 - w) / 2).max(8);
+    let y0 = (10.0 * scale) as i32;
+    let rect = (x0, y0, x0 + w, y0 + h);
+
+    cv.rrect_framed(x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32, 10.0 * scale, SURFACE_DARK, BORDER);
+
+    let is_over = |r: IRect| {
+        mouse.is_some_and(|(mx, my)| {
+            let (ix, iy) = (mx as i32, my as i32);
+            ix >= r.0 && ix < r.2 && iy >= r.1 && iy < r.3
+        })
+    };
+
+    let by0 = y0 + (5.0 * scale) as i32;
+    let by1 = y0 + h - (5.0 * scale) as i32;
+    let cy = (by0 + by1) as f32 * 0.5;
+    let base = cy + fsz * 0.35;
+
+    let mut x = x0 + pad;
+    text.draw(cv, x as f32, base, lbl_head, fsz, DIM);
+    x += head_w + gap;
+
+    let grp_x0 = x;
+    let grp_x1 = x + step_w + pill_w + step_w;
+    let r_sm = (grp_x0, by0, grp_x0 + step_w, by1);
+    let r_sz = (r_sm.2, by0, r_sm.2 + pill_w, by1);
+    let r_bg = (r_sz.2, by0, grp_x1, by1);
+    let over_sz = is_over(r_sz);
+
+    cv.rrect_framed(
+        grp_x0 as f32,
+        by0 as f32,
+        grp_x1 as f32,
+        by1 as f32,
+        6.0 * scale,
+        0x14171D,
+        if over_sz { 0x5B9BFF } else { 0x333947 },
+    );
+
+    let lw_s = (1.5 * scale).max(1.2);
+    if is_over(r_sm) {
+        cv.rrect(r_sm.0 as f32 + 1.0, r_sm.1 as f32 + 1.0, r_sm.2 as f32, r_sm.3 as f32 - 1.0, 5.0 * scale, HOVER);
+    }
+    let sm_cx = (r_sm.0 + r_sm.2) as f32 * 0.5;
+    draw_stroke(cv, &[(sm_cx - 4.2 * scale, cy), (sm_cx + 4.2 * scale, cy)], lw_s, TEXT);
+    cv.fill(r_sm.2, by0 + (4.0 * scale) as i32, r_sm.2 + 1, by1 - (4.0 * scale) as i32, 0x2B303B);
+
+    if over_sz {
+        cv.fill(r_sz.0 + 1, r_sz.1 + 1, r_sz.2, r_sz.3 - 1, 0x222733);
+    }
+    let chev_space = 11.0 * scale;
+    let lw_txt = text.width(size_label, fsz);
+    let tx = (r_sz.0 + r_sz.2) as f32 * 0.5 - (lw_txt + chev_space) * 0.5;
+    text.draw(cv, tx, base, size_label, fsz, if over_sz { 0xFFFFFF } else { TEXT });
+    let chx = tx + lw_txt + 5.5 * scale;
+    let ch_k = 2.6 * scale;
+    draw_stroke(
+        cv,
+        &[(chx - ch_k, cy - ch_k * 0.35), (chx, cy + ch_k * 0.55), (chx + ch_k, cy - ch_k * 0.35)],
+        (1.3 * scale).max(1.0),
+        if over_sz { ACTIVE_ICON } else { DIM },
+    );
+    cv.fill(r_sz.2, by0 + (4.0 * scale) as i32, r_sz.2 + 1, by1 - (4.0 * scale) as i32, 0x2B303B);
+
+    if is_over(r_bg) {
+        cv.rrect(r_bg.0 as f32 + 1.0, r_bg.1 as f32 + 1.0, r_bg.2 as f32 - 1.0, r_bg.3 as f32 - 1.0, 5.0 * scale, HOVER);
+    }
+    let bg_cx = (r_bg.0 + r_bg.2) as f32 * 0.5;
+    draw_stroke(cv, &[(bg_cx - 4.2 * scale, cy), (bg_cx + 4.2 * scale, cy)], lw_s, TEXT);
+    draw_stroke(cv, &[(bg_cx, cy - 4.2 * scale), (bg_cx, cy + 4.2 * scale)], lw_s, TEXT);
+
+    let r_bd = (grp_x1 + gap, by0, grp_x1 + gap + bold_w, by1);
+    if bold_on {
+        cv.rrect_framed(r_bd.0 as f32, r_bd.1 as f32, r_bd.2 as f32, r_bd.3 as f32, 6.0 * scale, ACTIVE_BG, ACTIVE_BORDER);
+    } else {
+        cv.rrect_framed(
+            r_bd.0 as f32,
+            r_bd.1 as f32,
+            r_bd.2 as f32,
+            r_bd.3 as f32,
+            6.0 * scale,
+            if is_over(r_bd) { HOVER } else { BUTTON },
+            0x333947,
+        );
+    }
+    let bc = if bold_on { ACTIVE_ICON } else { TEXT };
+    let bw_txt = text.width("B", fsz);
+    let btx = (r_bd.0 + r_bd.2) as f32 * 0.5 - bw_txt * 0.5 - 0.4 * scale;
+    text.draw(cv, btx, base, "B", fsz, bc);
+    text.draw(cv, btx + (0.9 * scale).max(1.0), base, "B", fsz, bc);
+
+    TextStyleBar {
+        rect,
+        size_rect: r_sz,
+        items: vec![
+            (TextStyleHit::Smaller, r_sm),
+            (TextStyleHit::SizeMenu, r_sz),
+            (TextStyleHit::Bigger, r_bg),
+            (TextStyleHit::Bold, r_bd),
+        ],
     }
 }
 
@@ -2324,6 +2857,9 @@ pub enum Tool {
     EditText,
     Sign,
     Image,
+    Highlight,
+    Underline,
+    StrikeOut,
     Note,
     Pen,
     Rect,
@@ -2333,6 +2869,9 @@ pub enum Tool {
     Measure,
     MeasureList,
     Outlines,
+    RotateCcw,
+    RotateCw,
+    SplitView,
     Spread,
     PageTheme,
     Print,
@@ -2340,6 +2879,7 @@ pub enum Tool {
     Search,
     Layers,
     Settings,
+    Overflow,
 }
 
 impl Tool {
@@ -2362,6 +2902,9 @@ impl Tool {
             Tool::EditText => pick("Edit existing PDF text (click any line)", "Editar texto existente del PDF (clic en una línea)", "Vorhandenen PDF-Text bearbeiten (Zeile anklicken)", "Modifier le texte PDF existant (cliquer une ligne)", "Editar texto existente do PDF (clique numa linha)", "Modifica testo PDF esistente (clic su una riga)"),
             Tool::Sign => pick("Sign (draw or import image)", "Firmar (dibujar o importar imagen)", "Unterschreiben (zeichnen oder Bild importieren)", "Signer (dessiner ou importer une image)", "Assinar (desenhar ou importar imagem)", "Firma (disegna o importa immagine)"),
             Tool::Image => pick("Insert image (PNG / JPEG)", "Insertar imagen (PNG / JPEG)", "Bild einfügen (PNG / JPEG)", "Insérer une image (PNG / JPEG)", "Inserir imagem (PNG / JPEG)", "Inserisci immagine (PNG / JPEG)"),
+            Tool::Highlight => pick("Highlight: drag over text or draw freehand on scanned PDFs (Shift: straight)", "Resaltar: arrastra sobre texto o a mano alzada en PDFs escaneados (Mayús: recto)", "Hervorheben: über Text ziehen oder frei auf Scans zeichnen (Umschalt: gerade)", "Surligner : glisser sur le texte ou à main levée sur les scans (Maj : droit)", "Destacar: arraste sobre texto ou à mão livre em PDFs digitalizados (Shift: reto)", "Evidenzia: trascina sul testo o a mano libera su PDF scansionati (Maiusc: dritto)"),
+            Tool::Underline => pick("Underline: drag over text", "Subrayar: arrastra sobre texto", "Unterstreichen: über Text ziehen", "Souligner : glisser sur le texte", "Sublinhar: arraste sobre texto", "Sottolinea: trascina sul testo"),
+            Tool::StrikeOut => pick("Strikethrough: drag over text", "Tachar: arrastra sobre texto", "Durchstreichen: über Text ziehen", "Barrer : glisser sur le texte", "Riscar: arraste sobre texto", "Barrato: trascina sul testo"),
             Tool::Note => pick("Sticky note: click on page and type", "Nota adhesiva: clic en la página y escribe", "Notiz: auf die Seite klicken und schreiben", "Note : cliquez sur la page et écrivez", "Nota adesiva: clique na página e digite", "Nota: fai clic sulla pagina e scrivi"),
             Tool::Pen => pick("Freehand ink (Esc to finish)", "Dibujar a mano alzada (Esc para terminar)", "Freihand zeichnen (Esc zum Beenden)", "Dessin à main levée (Échap pour terminer)", "Desenhar à mão livre (Esc para concluir)", "Disegno a mano libera (Esc per terminare)"),
             Tool::Rect => pick("Rectangle: drag on page", "Rectángulo: arrastra sobre la página", "Rechteck: auf der Seite ziehen", "Rectangle : glisser sur la page", "Retângulo: arraste sobre a página", "Rettangolo: trascina sulla pagina"),
@@ -2370,6 +2913,9 @@ impl Tool {
             Tool::Cover => pick("Whiteout rectangle (drag). Note: underlying PDF content remains", "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF", "Weißes Abdeckrechteck (ziehen). Hinweis: Inhalt darunter bleibt im PDF", "Masque blanc (glisser). Attention : le contenu dessous reste dans le PDF", "Cobrir com retângulo branco (arraste). Aviso: o conteúdo abaixo permanece no PDF", "Rettangolo coprente bianco (trascina). Nota: il contenuto sottostante resta nel PDF"),
             Tool::Measure => pick("Measure: distance, polyline, area, perimeter, count or calibrate scale", "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala", "Messen: Strecke, Linienzug, Fläche, Umfang, Zählen oder Maßstab kalibrieren", "Mesurer : distance, polyligne, aire, périmètre, compter ou calibrer l'échelle", "Medir: distância, trechos, área, perímetro, contar ou calibrar escala", "Misura: distanza, polilinea, area, perimetro, conta o calibra scala"),
             Tool::Outlines => pick("Table of contents / Bookmarks (Cmd+B)", "Índice / Marcadores (Cmd+B)", "Inhaltsverzeichnis / Lesezeichen (Cmd+B)", "Table des matières / Signets (Cmd+B)", "Índice / Marcadores (Cmd+B)", "Indice / Segnalibri (Cmd+B)"),
+            Tool::RotateCcw => pick("Rotate page 90° CCW (Shift+R / Cmd+[)", "Girar página 90° izquierda (Mayús+R / Cmd+[)", "Seite 90° gegen Uhrzeigersinn drehen (Umschalt+R / Cmd+[)", "Pivoter la page 90° antihoraire (Maj+R / Cmd+[)", "Girar página 90° anti-horário (Shift+R / Cmd+[)", "Ruota pagina 90° antiorario (Maiusc+R / Cmd+[)"),
+            Tool::RotateCw => pick("Rotate page 90° CW (R / Cmd+])", "Girar página 90° derecha (R / Cmd+])", "Seite 90° im Uhrzeigersinn drehen (R / Cmd+])", "Pivoter la page 90° horaire (R / Cmd+])", "Girar página 90° horário (R / Cmd+])", "Ruota pagina 90° orario (R / Cmd+])"),
+            Tool::SplitView => pick("Split view: Off / Side-by-side / Stacked (Cmd+\\ · Shift+Click link opens in other pane)", "Vista dividida: No / Lado a lado / Arriba-abajo (Cmd+\\ · Mayús+Clic en enlace abre en el otro panel)", "Geteilte Ansicht: Aus / Nebeneinander / Übereinander (Cmd+\\ · Umschalt+Klick auf Link im anderen Bereich)", "Vue partagée : Non / Côte à côte / Empilée (Cmd+\\ · Maj+Clic lien dans l'autre volet)", "Vista dividida: Não / Lado a lado / Empilhada (Cmd+\\ · Shift+Clique link abre no outro painel)", "Vista divisa: No / Affiancata / Impilata (Cmd+\\ · Maiusc+Clic link nell'altro pannello)"),
             Tool::Spread => pick("Page layout: Single / 2-page / Book (Cmd+3)", "Vista: 1 página / 2 páginas / Libro (Cmd+3)", "Seitenlayout: Einzeln / 2 Seiten / Buch (Cmd+3)", "Affichage : 1 page / 2 pages / Livre (Cmd+3)", "Layout: 1 página / 2 páginas / Livro (Cmd+3)", "Layout: 1 pagina / 2 pagine / Libro (Cmd+3)"),
             Tool::PageTheme => pick("Reading theme: Normal / Sepia / Dark (Alt+D)", "Modo lectura: Normal / Sepia / Oscuro (Alt+D)", "Lesemodus: Normal / Sepia / Dunkel (Alt+D)", "Mode lecture : Normal / Sépia / Sombre (Alt+D)", "Modo leitura: Normal / Sépia / Escuro (Alt+D)", "Modalità lettura: Normale / Seppia / Scuro (Alt+D)"),
             Tool::Print => pick("Print (Cmd+P)", "Imprimir (Cmd+P)", "Drucken (Cmd+P)", "Imprimer (Cmd+P)", "Imprimir (Cmd+P)", "Stampa (Cmd+P)"),
@@ -2378,6 +2924,7 @@ impl Tool {
             Tool::MeasureList => pick("Measure list: groups, totals & Excel CSV export (M)", "Lista de medidas: grupos, totales y exportar a Excel (M)", "Messliste: Gruppen, Summen & Excel-CSV-Export (M)", "Liste des mesures : groupes, totaux et export Excel CSV (M)", "Lista de medidas: grupos, totais e exportar CSV para Excel (M)", "Elenco misure: gruppi, totali ed esportazione CSV Excel (M)"),
             Tool::Layers => pick("Layers (L)", "Capas (L)", "Ebenen (L)", "Calques (L)", "Camadas (L)", "Livelli (L)"),
             Tool::Settings => pick("Settings & Language", "Ajustes e idioma", "Einstellungen & Sprache", "Paramètres et langue", "Configurações e idioma", "Impostazioni e lingua"),
+            Tool::Overflow => pick("More tools", "Más herramientas", "Weitere Werkzeuge", "Plus d'outils", "Mais ferramentas", "Altri strumenti"),
         };
         #[cfg(not(target_os = "macos"))]
         match self {
@@ -2396,6 +2943,9 @@ impl Tool {
             Tool::EditText => pick("Edit existing PDF text (click any line)", "Editar texto existente del PDF (clic en una línea)", "Vorhandenen PDF-Text bearbeiten (Zeile anklicken)", "Modifier le texte PDF existant (cliquer une ligne)", "Editar texto existente do PDF (clique numa linha)", "Modifica testo PDF esistente (clic su una riga)"),
             Tool::Sign => pick("Sign (draw or import image)", "Firmar (dibujar o importar imagen)", "Unterschreiben (zeichnen oder Bild importieren)", "Signer (dessiner ou importer une image)", "Assinar (desenhar ou importar imagem)", "Firma (disegna o importa immagine)"),
             Tool::Image => pick("Insert image (PNG / JPEG)", "Insertar imagen (PNG / JPEG)", "Bild einfügen (PNG / JPEG)", "Insérer une image (PNG / JPEG)", "Inserir imagem (PNG / JPEG)", "Inserisci immagine (PNG / JPEG)"),
+            Tool::Highlight => pick("Highlight: drag over text or draw freehand on scanned PDFs (Shift: straight)", "Resaltar: arrastra sobre texto o a mano alzada en PDFs escaneados (Mayús: recto)", "Hervorheben: über Text ziehen oder frei auf Scans zeichnen (Umschalt: gerade)", "Surligner : glisser sur le texte ou à main levée sur les scans (Maj : droit)", "Destacar: arraste sobre texto ou à mão livre em PDFs digitalizados (Shift: reto)", "Evidenzia: trascina sul testo o a mano libera su PDF scansionati (Maiusc: dritto)"),
+            Tool::Underline => pick("Underline: drag over text", "Subrayar: arrastra sobre texto", "Unterstreichen: über Text ziehen", "Souligner : glisser sur le texte", "Sublinhar: arraste sobre texto", "Sottolinea: trascina sul testo"),
+            Tool::StrikeOut => pick("Strikethrough: drag over text", "Tachar: arrastra sobre texto", "Durchstreichen: über Text ziehen", "Barrer : glisser sur le texte", "Riscar: arraste sobre texto", "Barrato: trascina sul testo"),
             Tool::Note => pick("Sticky note: click on page and type", "Nota adhesiva: clic en la página y escribe", "Notiz: auf die Seite klicken und schreiben", "Note : cliquez sur la page et écrivez", "Nota adesiva: clique na página e digite", "Nota: fai clic sulla pagina e scrivi"),
             Tool::Pen => pick("Freehand ink (Esc to finish)", "Dibujar a mano alzada (Esc para terminar)", "Freihand zeichnen (Esc zum Beenden)", "Dessin à main levée (Échap pour terminer)", "Desenhar à mão livre (Esc para concluir)", "Disegno a mano libera (Esc per terminare)"),
             Tool::Rect => pick("Rectangle: drag on page", "Rectángulo: arrastra sobre la página", "Rechteck: auf der Seite ziehen", "Rectangle : glisser sur la page", "Retângulo: arraste sobre a página", "Rettangolo: trascina sulla pagina"),
@@ -2404,6 +2954,9 @@ impl Tool {
             Tool::Cover => pick("Whiteout rectangle (drag). Note: underlying PDF content remains", "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF", "Weißes Abdeckrechteck (ziehen). Hinweis: Inhalt darunter bleibt im PDF", "Masque blanc (glisser). Attention : le contenu dessous reste dans le PDF", "Cobrir com retângulo branco (arraste). Aviso: o conteúdo abaixo permanece no PDF", "Rettangolo coprente bianco (trascina). Nota: il contenuto sottostante resta nel PDF"),
             Tool::Measure => pick("Measure: distance, polyline, area, perimeter, count or calibrate scale", "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala", "Messen: Strecke, Linienzug, Fläche, Umfang, Zählen oder Maßstab kalibrieren", "Mesurer : distance, polyligne, aire, périmètre, compter ou calibrer l'échelle", "Medir: distância, trechos, área, perímetro, contar ou calibrar escala", "Misura: distanza, polilinea, area, perimetro, conta o calibra scala"),
             Tool::Outlines => pick("Table of contents / Bookmarks (Ctrl+B)", "Índice / Marcadores (Ctrl+B)", "Inhaltsverzeichnis / Lesezeichen (Strg+B)", "Table des matières / Signets (Ctrl+B)", "Índice / Marcadores (Ctrl+B)", "Indice / Segnalibri (Ctrl+B)"),
+            Tool::RotateCcw => pick("Rotate page 90° CCW (Shift+R / Ctrl+[)", "Girar página 90° izquierda (Mayús+R / Ctrl+[)", "Seite 90° gegen Uhrzeigersinn drehen (Umschalt+R / Strg+[)", "Pivoter la page 90° antihoraire (Maj+R / Ctrl+[)", "Girar página 90° anti-horário (Shift+R / Ctrl+[)", "Ruota pagina 90° antiorario (Maiusc+R / Ctrl+[)"),
+            Tool::RotateCw => pick("Rotate page 90° CW (R / Ctrl+])", "Girar página 90° derecha (R / Ctrl+])", "Seite 90° im Uhrzeigersinn drehen (R / Strg+])", "Pivoter la page 90° horaire (R / Ctrl+])", "Girar página 90° horário (R / Ctrl+])", "Ruota pagina 90° orario (R / Ctrl+])"),
+            Tool::SplitView => pick("Split view: Off / Side-by-side / Stacked (Ctrl+\\ · Shift+Click link opens in other pane)", "Vista dividida: No / Lado a lado / Arriba-abajo (Ctrl+\\ · Mayús+Clic en enlace abre en el otro panel)", "Geteilte Ansicht: Aus / Nebeneinander / Übereinander (Strg+\\ · Umschalt+Klick auf Link im anderen Bereich)", "Vue partagée : Non / Côte à côte / Empilée (Ctrl+\\ · Maj+Clic lien dans l'autre volet)", "Vista dividida: Não / Lado a lado / Empilhada (Ctrl+\\ · Shift+Clique link abre no outro painel)", "Vista divisa: No / Affiancata / Impilata (Ctrl+\\ · Maiusc+Clic link nell'altro pannello)"),
             Tool::Spread => pick("Page layout: Single / 2-page / Book (Ctrl+3)", "Vista: 1 página / 2 páginas / Libro (Ctrl+3)", "Seitenlayout: Einzeln / 2 Seiten / Buch (Strg+3)", "Affichage : 1 page / 2 pages / Livre (Ctrl+3)", "Layout: 1 página / 2 páginas / Livro (Ctrl+3)", "Layout: 1 pagina / 2 pagine / Libro (Ctrl+3)"),
             Tool::PageTheme => pick("Reading theme: Normal / Sepia / Dark (Alt+D)", "Modo lectura: Normal / Sepia / Oscuro (Alt+D)", "Lesemodus: Normal / Sepia / Dunkel (Alt+D)", "Mode lecture : Normal / Sépia / Sombre (Alt+D)", "Modo leitura: Normal / Sépia / Escuro (Alt+D)", "Modalità lettura: Normale / Seppia / Scuro (Alt+D)"),
             Tool::Print => pick("Print (Ctrl+P)", "Imprimir (Ctrl+P)", "Drucken (Strg+P)", "Imprimer (Ctrl+P)", "Imprimir (Ctrl+P)", "Stampa (Ctrl+P)"),
@@ -2412,6 +2965,52 @@ impl Tool {
             Tool::MeasureList => pick("Measure list: groups, totals & Excel CSV export (M)", "Lista de medidas: grupos, totales y exportar a Excel (M)", "Messliste: Gruppen, Summen & Excel-CSV-Export (M)", "Liste des mesures : groupes, totaux et export Excel CSV (M)", "Lista de medidas: grupos, totais e exportar CSV para Excel (M)", "Elenco misure: gruppi, totali ed esportazione CSV Excel (M)"),
             Tool::Layers => pick("Layers (L)", "Capas (L)", "Ebenen (L)", "Calques (L)", "Camadas (L)", "Livelli (L)"),
             Tool::Settings => pick("Settings & Language", "Ajustes e idioma", "Einstellungen & Sprache", "Paramètres et langue", "Configurações e idioma", "Impostazioni e lingua"),
+            Tool::Overflow => pick("More tools", "Más herramientas", "Weitere Werkzeuge", "Plus d'outils", "Mais ferramentas", "Altri strumenti"),
+        }
+    }
+
+    /// Short localized menu label used in the responsive overflow menu.
+    pub fn label(self) -> &'static str {
+        use crate::i18n::pick;
+        match self {
+            Tool::Thumbs => pick("Page thumbnails", "Miniaturas", "Seitenminiaturen", "Miniatures", "Miniaturas", "Miniature"),
+            Tool::Open => pick("Open…", "Abrir…", "Öffnen…", "Ouvrir…", "Abrir…", "Apri…"),
+            Tool::Save => pick("Save", "Guardar", "Speichern", "Enregistrer", "Salvar", "Salva"),
+            Tool::Undo => pick("Undo", "Deshacer", "Rückgängig", "Annuler", "Desfazer", "Annulla"),
+            Tool::PrevPage => pick("Previous page", "Página anterior", "Vorherige Seite", "Page précédente", "Página anterior", "Pagina precedente"),
+            Tool::PageField => pick("Go to page…", "Ir a página…", "Zur Seite…", "Aller à la page…", "Ir para página…", "Vai a pagina…"),
+            Tool::NextPage => pick("Next page", "Página siguiente", "Nächste Seite", "Page suivante", "Próxima página", "Pagina successiva"),
+            Tool::ZoomOut => pick("Zoom out", "Alejar", "Verkleinern", "Zoom arrière", "Diminuir zoom", "Riduci zoom"),
+            Tool::ZoomIn => pick("Zoom in", "Acercar", "Vergrößern", "Zoom avant", "Aumentar zoom", "Aumenta zoom"),
+            Tool::FitPage => pick("Fit page", "Página entera", "Ganze Seite", "Page entière", "Ajustar à página", "Adatta alla pagina"),
+            Tool::FitWidth => pick("Fit width", "Ancho de página", "Seitenbreite", "Largeur de page", "Ajustar à largura", "Adatta larghezza"),
+            Tool::AddText => pick("Add text", "Añadir texto", "Text hinzufügen", "Ajouter du texte", "Adicionar texto", "Aggiungi testo"),
+            Tool::EditText => pick("Edit PDF text", "Editar texto PDF", "PDF-Text bearbeiten", "Modifier le texte PDF", "Editar texto PDF", "Modifica testo PDF"),
+            Tool::Sign => pick("Sign", "Firmar", "Unterschreiben", "Signer", "Assinar", "Firma"),
+            Tool::Image => pick("Insert image", "Insertar imagen", "Bild einfügen", "Insérer une image", "Inserir imagem", "Inserisci immagine"),
+            Tool::Highlight => pick("Highlight", "Resaltar", "Hervorheben", "Surligner", "Destacar", "Evidenzia"),
+            Tool::Underline => pick("Underline", "Subrayar", "Unterstreichen", "Souligner", "Sublinhar", "Sottolinea"),
+            Tool::StrikeOut => pick("Strikethrough", "Tachar", "Durchstreichen", "Barrer", "Riscar", "Barrato"),
+            Tool::Note => pick("Sticky note", "Nota adhesiva", "Notiz", "Note", "Nota adesiva", "Nota"),
+            Tool::Pen => pick("Freehand pen", "Lápiz libre", "Freihandstift", "Stylo libre", "Caneta livre", "Penna libera"),
+            Tool::Rect => pick("Rectangle", "Rectángulo", "Rechteck", "Rectangle", "Retângulo", "Rettangolo"),
+            Tool::Ellipse => pick("Ellipse", "Elipse", "Ellipse", "Ellipse", "Elipse", "Ellisse"),
+            Tool::Arrow => pick("Arrow", "Flecha", "Pfeil", "Flèche", "Seta", "Freccia"),
+            Tool::Cover => pick("Whiteout box", "Rectángulo blanco", "Abdeckrechteck", "Masque blanc", "Retângulo branco", "Rettangolo bianco"),
+            Tool::Measure => pick("Measure…", "Medir…", "Messen…", "Mesurer…", "Medir…", "Misura…"),
+            Tool::MeasureList => pick("Measure list", "Lista de medidas", "Messliste", "Liste des mesures", "Lista de medidas", "Elenco misure"),
+            Tool::Outlines => pick("Table of contents", "Índice / Marcadores", "Inhaltsverzeichnis", "Table des matières", "Índice / Marcadores", "Indice / Segnalibri"),
+            Tool::RotateCcw => pick("Rotate 90° CCW", "Girar 90° izquierda", "90° links drehen", "Pivoter 90° gauche", "Girar 90° esquerda", "Ruota 90° sinistra"),
+            Tool::RotateCw => pick("Rotate 90° CW", "Girar 90° derecha", "90° rechts drehen", "Pivoter 90° droite", "Girar 90° direita", "Ruota 90° destra"),
+            Tool::SplitView => pick("Split view", "Vista dividida", "Geteilte Ansicht", "Vue partagée", "Vista dividida", "Vista divisa"),
+            Tool::Spread => pick("Page layout", "Vista de páginas", "Seitenlayout", "Mise en page", "Layout de página", "Layout pagine"),
+            Tool::PageTheme => pick("Reading theme", "Modo lectura", "Lesemodus", "Mode lecture", "Modo leitura", "Modalità lettura"),
+            Tool::Print => pick("Print", "Imprimir", "Drucken", "Imprimer", "Imprimir", "Stampa"),
+            Tool::Reload => pick("Reload from disk", "Recargar", "Neu laden", "Recharger", "Recarregar", "Ricarica"),
+            Tool::Search => pick("Search", "Buscar", "Suchen", "Rechercher", "Pesquisar", "Cerca"),
+            Tool::Layers => pick("Layers", "Capas", "Ebenen", "Calques", "Camadas", "Livelli"),
+            Tool::Settings => pick("Settings & Language", "Ajustes e idioma", "Einstellungen", "Paramètres", "Configurações", "Impostazioni"),
+            Tool::Overflow => pick("More tools", "Más herramientas", "Weitere Werkzeuge", "Plus d'outils", "Mais ferramentas", "Altri strumenti"),
         }
     }
 }
@@ -2439,11 +3038,16 @@ pub struct ToolbarState {
     pub goto: Option<String>,
     /// Herramienta de dibujo o colocación activa.
     pub placing: Option<Tool>,
+    /// True while the toolbar overflow menu (`»`) is open.
+    pub overflow_open: bool,
+    /// True while Split View (`Vertical` or `Horizontal`) is active.
+    pub split_on: bool,
 }
 
 /// Barra ya dibujada: dónde quedó cada botón.
 pub struct Toolbar {
     items: Vec<(Tool, IRect, bool)>,
+    overflow: Vec<(Tool, bool)>,
 }
 
 impl Toolbar {
@@ -2463,6 +3067,16 @@ impl Toolbar {
     /// Dónde quedó un botón (para abrir su desplegable debajo).
     pub fn rect_of(&self, t: Tool) -> Option<IRect> {
         self.items.iter().find(|(x, _, _)| *x == t).map(|(_, r, _)| *r)
+    }
+
+    /// Tools that did not fit in the current window width and belong in the overflow menu.
+    pub fn overflow(&self) -> &[(Tool, bool)] {
+        &self.overflow
+    }
+
+    /// Rendered toolbar buttons with their bounding rectangles and enabled flags.
+    pub fn items(&self) -> &[(Tool, IRect, bool)] {
+        &self.items
     }
 
     fn item_at(&self, x: f64, y: f64) -> Option<&(Tool, IRect, bool)> {
@@ -2555,18 +3169,28 @@ pub fn draw_tab_bar(
     let top_gap = (5.0 * scale) as i32;
     let gap = (3.0 * scale) as i32;
     let new_w = (30.0 * scale) as i32;
-    let count = items.len().max(1) as i32;
-    let avail = (w - pad_l * 2 - new_w - gap * count).max(60);
     let max_tw = (210.0 * scale) as i32;
     let min_tw = (86.0 * scale) as i32;
-    let tw = (avail / count).clamp(min_tw, max_tw);
+    let strip_avail = (w - pad_l * 2 - new_w).max(min_tw + gap);
+    let max_vis = ((strip_avail) / (min_tw + gap)).max(1) as usize;
+    let (vis_start, vis_end) = if items.len() <= max_vis {
+        (0, items.len())
+    } else {
+        let active_idx = items.iter().position(|t| t.active).unwrap_or(0);
+        let half = max_vis / 2;
+        let start = active_idx.saturating_sub(half).min(items.len() - max_vis);
+        (start, start + max_vis)
+    };
+    let vis_count = (vis_end - vis_start).max(1) as i32;
+    let avail = (w - pad_l * 2 - new_w - gap * vis_count).max(60);
+    let tw = (avail / vis_count).clamp(min_tw, max_tw);
 
     let close_sz = (18.0 * scale) as i32;
     let size = 12.0 * scale;
-    let mut tabs = Vec::with_capacity(items.len());
+    let mut tabs = Vec::with_capacity(vis_end - vis_start);
     let mut x = pad_l;
 
-    for (i, tab) in items.iter().enumerate() {
+    for (i, tab) in items.iter().enumerate().take(vis_end).skip(vis_start) {
         let r = (x, top_gap, x + tw, h);
         let cr = (
             r.2 - close_sz - (6.0 * scale) as i32,
@@ -3123,6 +3747,38 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
             );
             draw_stroke(cv, &[(cx - s * 0.88, cy + s * 0.86), (cx + s * 0.88, cy + s * 0.86)], lw, c);
         }
+        Tool::Highlight => {
+            // Angled chisel-tip highlighter marker + clean highlight bar underneath.
+            draw_stroke(
+                cv,
+                &[
+                    (cx - s * 0.42, cy + s * 0.36),
+                    (cx + s * 0.32, cy - s * 0.80),
+                    (cx + s * 0.78, cy - s * 0.46),
+                    (cx + s * 0.04, cy + s * 0.66),
+                    (cx - s * 0.42, cy + s * 0.36),
+                ],
+                lw * 0.95,
+                c,
+            );
+            draw_stroke(cv, &[(cx - s * 0.56, cy + s * 0.62), (cx - s * 0.14, cy + s * 0.62)], lw, c);
+            draw_stroke(cv, &[(cx - s * 0.84, cy + s * 0.86), (cx + s * 0.84, cy + s * 0.86)], lw * 1.3, c);
+        }
+        Tool::Underline => {
+            // Crisp 'U' letter + bold horizontal underline bar below.
+            let mut u_pts = vec![(cx - s * 0.48, cy - s * 0.74), (cx - s * 0.48, cy - s * 0.04)];
+            u_pts.extend(arc(cx, cy - s * 0.04, s * 0.48, std::f32::consts::PI, 0.0, 12));
+            u_pts.push((cx + s * 0.48, cy - s * 0.74));
+            draw_stroke(cv, &u_pts, lw, c);
+            draw_stroke(cv, &[(cx - s * 0.74, cy + s * 0.78), (cx + s * 0.74, cy + s * 0.78)], lw * 1.15, c);
+        }
+        Tool::StrikeOut => {
+            // Crisp 'S' curve with a clear horizontal strikethrough line through the center.
+            let mut s_pts = arc(cx, cy - s * 0.36, s * 0.36, -0.35, -3.55, 10);
+            s_pts.extend(arc(cx, cy + s * 0.36, s * 0.36, -1.57, 2.55, 10));
+            draw_stroke(cv, &s_pts, lw * 0.95, c);
+            draw_stroke(cv, &[(cx - s * 0.86, cy), (cx + s * 0.86, cy)], lw * 1.15, c);
+        }
         Tool::Note => {
             // Clean outline speech/comment bubble with two text strokes.
             draw_stroke(
@@ -3206,6 +3862,41 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
             draw_stroke(cv, &[(cx + s * 0.24, cy), (cx + s * 0.88, cy)], lw, c);
             draw_stroke(cv, &[(cx + s * 0.08, cy + s * 0.54), (cx + s * 0.78, cy + s * 0.54)], lw, c);
         }
+        tool @ (Tool::RotateCcw | Tool::RotateCw) => {
+            // Small page rectangle + curved directional arrow (symmetric mirror for CCW vs CW).
+            let ccw = tool == Tool::RotateCcw;
+            let mx = |px: f32| if ccw { px } else { 2.0 * cx - px };
+            let (px0, px1) = (mx(cx - s * 0.20), mx(cx + s * 0.78));
+            cv.rrect_stroke(px0.min(px1), cy - s * 0.04, px0.max(px1), cy + s * 0.86, s * 0.14, lw, c);
+
+            let (acx, acy, r) = (cx - s * 0.08, cy + s * 0.02, s * 0.74);
+            let (a0, a1) = (-2.42_f32, -0.58_f32);
+            let pts: Vec<(f32, f32)> = arc(acx, acy, r, a0, a1, 18)
+                .into_iter()
+                .map(|(x, y)| (mx(x), y))
+                .collect();
+            draw_stroke(cv, &pts, lw, c);
+            // Chevron arrowhead at `a0` pointing in the CCW direction (mirrored automatically for CW).
+            let (tip_x, tip_y) = (acx + r * a0.cos(), acy + r * a0.sin());
+            let (tx, ty) = (a0.sin(), -a0.cos());
+            let len = s * 0.40;
+            let wing = |k: f32| {
+                let (sn, cs) = k.sin_cos();
+                let wx = tip_x - (tx * cs - ty * sn) * len;
+                let wy = tip_y - (tx * sn + ty * cs) * len;
+                (mx(wx), wy)
+            };
+            draw_stroke(cv, &[wing(0.75), (mx(tip_x), tip_y), wing(-0.75)], lw, c);
+        }
+        Tool::SplitView => {
+            // Two independent split panes with a center divider and staggered text lines.
+            cv.rrect_stroke(cx - s * 0.90, cy - s * 0.72, cx + s * 0.90, cy + s * 0.72, s * 0.22, lw, c);
+            draw_stroke(cv, &[(cx, cy - s * 0.72), (cx, cy + s * 0.72)], lw * 1.1, c);
+            draw_stroke(cv, &[(cx - s * 0.62, cy - s * 0.26), (cx - s * 0.24, cy - s * 0.26)], lw * 0.85, c);
+            draw_stroke(cv, &[(cx - s * 0.62, cy + s * 0.14), (cx - s * 0.24, cy + s * 0.14)], lw * 0.85, c);
+            draw_stroke(cv, &[(cx + s * 0.24, cy - s * 0.08), (cx + s * 0.62, cy - s * 0.08)], lw * 0.85, c);
+            draw_stroke(cv, &[(cx + s * 0.24, cy + s * 0.32), (cx + s * 0.62, cy + s * 0.32)], lw * 0.85, c);
+        }
         Tool::Spread => {
             // Open two-page book spread icon.
             cv.rrect_stroke(cx - s * 0.92, cy - s * 0.72, cx, cy + s * 0.72, s * 0.20, lw, c);
@@ -3260,6 +3951,24 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
                     c,
                 );
             }
+        }
+        Tool::Overflow => {
+            // Double right-chevron (») for responsive overflow menu.
+            let dx = s * 0.34;
+            let dy = s * 0.48;
+            let off = s * 0.28;
+            draw_stroke(
+                cv,
+                &[(cx - off - dx * 0.6, cy - dy), (cx - off + dx * 0.5, cy), (cx - off - dx * 0.6, cy + dy)],
+                lw * 1.05,
+                c,
+            );
+            draw_stroke(
+                cv,
+                &[(cx + off - dx * 0.6, cy - dy), (cx + off + dx * 0.5, cy), (cx + off - dx * 0.6, cy + dy)],
+                lw * 1.05,
+                c,
+            );
         }
         Tool::PageField => {}
     }
@@ -3369,84 +4078,225 @@ pub fn draw_toolbar_at(
     let w = cv.w as i32;
     cv.fill(0, y_off, w, y_off + h, BAR);
     cv.fill(0, y_off + h - 1, w, y_off + h, BAR_EDGE);
-    let bw = (38.0 * scale) as i32;
+    let bw = (34.0 * scale) as i32;
     let bh = (32.0 * scale) as i32;
     let y0 = y_off + (h - bh) / 2;
     let gap = (10.0 * scale) as i32;
     let s = 8.2 * scale;
-    let mut items: Vec<(Tool, IRect, bool)> = Vec::new();
-    let mut x = (6.0 * scale) as i32;
+    let pad_l = (6.0 * scale) as i32;
+    let pad_r = (6.0 * scale) as i32;
+    let field_w = (114.0 * scale) as i32;
+    let zoom_w = (70.0 * scale) as i32;
+    let measure_w = bw + (10.0 * scale) as i32;
     let d = st.has_doc;
-    let sep = |x: &mut i32, cv: &mut Canvas| {
-        *x += gap / 2;
-        cv.fill(*x, y0 + bh / 4, *x + (1.0 * scale).max(1.0) as i32, y0 + bh - bh / 4, 0x313644);
-        *x += gap / 2;
+
+    enum LeftEntry {
+        Btn(Tool, bool, i32),
+        Sep,
+        ZoomPct(i32),
+    }
+
+    let left_entries = [
+        LeftEntry::Btn(Tool::Thumbs, d, bw),
+        LeftEntry::Sep,
+        LeftEntry::Btn(Tool::Open, true, bw),
+        LeftEntry::Btn(Tool::Save, d && st.dirty, bw),
+        LeftEntry::Btn(Tool::Undo, d && st.can_undo, bw),
+        LeftEntry::Sep,
+        LeftEntry::Btn(Tool::PrevPage, d && st.page > 0, bw),
+        LeftEntry::Btn(Tool::PageField, d, field_w),
+        LeftEntry::Btn(Tool::NextPage, d && st.page + 1 < st.pages, bw),
+        LeftEntry::Sep,
+        LeftEntry::Btn(Tool::ZoomOut, d, bw),
+        LeftEntry::ZoomPct(zoom_w),
+        LeftEntry::Btn(Tool::ZoomIn, d, bw),
+        LeftEntry::Btn(Tool::FitPage, d, bw),
+        LeftEntry::Btn(Tool::FitWidth, d, bw),
+        LeftEntry::Sep,
+        LeftEntry::Btn(Tool::AddText, d, bw),
+        LeftEntry::Btn(Tool::EditText, d, bw),
+        LeftEntry::Btn(Tool::Sign, d, bw),
+        LeftEntry::Btn(Tool::Image, d, bw),
+        LeftEntry::Sep,
+        LeftEntry::Btn(Tool::Highlight, d, bw),
+        LeftEntry::Btn(Tool::Underline, d, bw),
+        LeftEntry::Btn(Tool::StrikeOut, d, bw),
+        LeftEntry::Btn(Tool::Note, d, bw),
+        LeftEntry::Btn(Tool::Pen, d, bw),
+        LeftEntry::Btn(Tool::Rect, d, bw),
+        LeftEntry::Btn(Tool::Ellipse, d, bw),
+        LeftEntry::Btn(Tool::Arrow, d, bw),
+        LeftEntry::Btn(Tool::Cover, d, bw),
+        LeftEntry::Sep,
+        LeftEntry::Btn(Tool::Measure, d, measure_w),
+        LeftEntry::Btn(Tool::MeasureList, d, bw),
+    ];
+
+    let left_total: i32 = pad_l
+        + left_entries
+            .iter()
+            .map(|e| match *e {
+                LeftEntry::Btn(_, _, wid) => wid,
+                LeftEntry::Sep => gap,
+                LeftEntry::ZoomPct(zw) => zw,
+            })
+            .sum::<i32>();
+
+    let right_core = [
+        (Tool::Layers, d && st.has_layers),
+        (Tool::Search, d),
+        (Tool::Reload, d),
+    ];
+    let right_secondary = [
+        (Tool::Print, d),
+        (Tool::PageTheme, d),
+        (Tool::Spread, d),
+        (Tool::SplitView, d),
+        (Tool::RotateCw, d),
+        (Tool::RotateCcw, d),
+        (Tool::Outlines, d),
+    ];
+
+    let sep_w = (1.0 * scale).max(1.0) as i32;
+    let draw_sep = |x: &mut i32, cv: &mut Canvas| {
+        let sx = *x + gap / 2;
+        cv.fill(sx, y0 + bh / 4, sx + sep_w, y0 + bh - bh / 4, 0x313644);
+        *x += gap;
     };
-    let mut push = |x: &mut i32, t: Tool, on: bool, wid: i32| {
-        items.push((t, (*x, y0, *x + wid, y0 + bh), on));
-        *x += wid;
+
+    let mut items: Vec<(Tool, IRect, bool)> = Vec::new();
+    let mut overflow: Vec<(Tool, bool)> = Vec::new();
+    let mut zoom_x_drawn: Option<i32> = None;
+
+    let right_all_w = (1 + right_core.len() + right_secondary.len()) as i32 * bw + pad_r;
+    if left_total + (8.0 * scale) as i32 + right_all_w <= w {
+        // Everything fits cleanly without overflow; preserve exact desktop layout.
+        let mut x = pad_l;
+        for entry in &left_entries {
+            match *entry {
+                LeftEntry::Btn(t, on, wid) => {
+                    items.push((t, (x, y0, x + wid, y0 + bh), on));
+                    x += wid;
+                }
+                LeftEntry::Sep => draw_sep(&mut x, cv),
+                LeftEntry::ZoomPct(zw) => {
+                    zoom_x_drawn = Some(x);
+                    x += zw;
+                }
+            }
+        }
+        let mut rx = w - pad_r - bw;
+        items.push((Tool::Settings, (rx, y0, rx + bw, y0 + bh), true));
+        for &(t, on) in right_core.iter().chain(right_secondary.iter()) {
+            rx -= bw;
+            items.push((t, (rx, y0, rx + bw, y0 + bh), on));
+        }
+    } else {
+        // Responsive layout: reserve pinned right tools + overflow (`»`) button so icons never overlap.
+        let overflow_pad = (4.0 * scale) as i32;
+        let overflow_slot = bw + overflow_pad * 2;
+        let mut rx = (w - pad_r - bw).max(0);
+        if rx + bw <= w {
+            items.push((Tool::Settings, (rx, y0, rx + bw, y0 + bh), true));
+        } else {
+            rx = w;
+        }
+        let mut overflow_right_core: Vec<(Tool, bool)> = Vec::new();
+        for &(t, on) in &right_core {
+            if rx - bw >= pad_l + overflow_slot {
+                rx -= bw;
+                items.push((t, (rx, y0, rx + bw, y0 + bh), on));
+            } else {
+                overflow_right_core.push((t, on));
+            }
+        }
+        let left_max_x = (rx - overflow_slot).max(pad_l);
+        let mut x = pad_l;
+        let mut pending_sep = false;
+        let mut overflowed_left = false;
+        let mut overflow_left: Vec<(Tool, bool)> = Vec::new();
+        for entry in &left_entries {
+            match *entry {
+                LeftEntry::Sep => {
+                    if !overflowed_left && x > pad_l {
+                        pending_sep = true;
+                    }
+                }
+                LeftEntry::ZoomPct(zw) => {
+                    if !overflowed_left && x + zw <= left_max_x {
+                        zoom_x_drawn = Some(x);
+                        x += zw;
+                    } else {
+                        overflowed_left = true;
+                    }
+                }
+                LeftEntry::Btn(t, on, wid) => {
+                    let need = wid + if pending_sep { gap } else { 0 };
+                    if !overflowed_left && x + need <= left_max_x {
+                        if pending_sep {
+                            draw_sep(&mut x, cv);
+                            pending_sep = false;
+                        }
+                        items.push((t, (x, y0, x + wid, y0 + bh), on));
+                        x += wid;
+                    } else {
+                        overflowed_left = true;
+                        pending_sep = false;
+                        if t != Tool::PageField {
+                            overflow_left.push((t, on));
+                        }
+                    }
+                }
+            }
+        }
+        let mut overflow_right_sec: Vec<(Tool, bool)> = Vec::new();
+        for &(t, on) in &right_secondary {
+            if !overflowed_left && rx - bw >= x + overflow_slot {
+                rx -= bw;
+                items.push((t, (rx, y0, rx + bw, y0 + bh), on));
+            } else {
+                overflow_right_sec.push((t, on));
+            }
+        }
+        overflow.extend(overflow_left);
+        overflow_right_sec.reverse();
+        overflow.extend(overflow_right_sec);
+        overflow_right_core.reverse();
+        overflow.extend(overflow_right_core);
+
+        if !overflow.is_empty() {
+            let ox = rx - bw - overflow_pad;
+            if ox >= x && ox + bw <= rx {
+                let any_on = overflow.iter().any(|&(_, on)| on);
+                items.push((Tool::Overflow, (ox, y0, ox + bw, y0 + bh), any_on));
+            }
+        }
+    }
+
+    let is_tool_active = |t: Tool| -> bool {
+        match t {
+            Tool::Thumbs => st.thumbs_on,
+            Tool::Outlines => st.outlines_on,
+            Tool::SplitView => st.split_on,
+            Tool::Spread => st.page_layout != crate::layout::PageLayout::Single,
+            Tool::PageTheme => st.page_theme != crate::viewer::PageTheme::Normal,
+            Tool::Layers => st.layers_on,
+            Tool::MeasureList => st.measures_on,
+            Tool::Search => st.search_on,
+            Tool::Overflow => st.overflow_open || overflow.iter().any(|&(ot, on)| on && match ot {
+                Tool::Thumbs => st.thumbs_on,
+                Tool::Outlines => st.outlines_on,
+                Tool::SplitView => st.split_on,
+                Tool::Spread => st.page_layout != crate::layout::PageLayout::Single,
+                Tool::PageTheme => st.page_theme != crate::viewer::PageTheme::Normal,
+                Tool::Layers => st.layers_on,
+                Tool::MeasureList => st.measures_on,
+                Tool::Search => st.search_on,
+                _ => st.placing == Some(ot),
+            }),
+            _ => st.placing == Some(t),
+        }
     };
-    push(&mut x, Tool::Thumbs, d, bw);
-    sep(&mut x, cv);
-    push(&mut x, Tool::Open, true, bw);
-    push(&mut x, Tool::Save, d && st.dirty, bw);
-    push(&mut x, Tool::Undo, d && st.can_undo, bw);
-    sep(&mut x, cv);
-    push(&mut x, Tool::PrevPage, d && st.page > 0, bw);
-    let field_w = (92.0 * scale) as i32;
-    push(&mut x, Tool::PageField, d, field_w);
-    push(&mut x, Tool::NextPage, d && st.page + 1 < st.pages, bw);
-    sep(&mut x, cv);
-    push(&mut x, Tool::ZoomOut, d, bw);
-    let zoom_w = (58.0 * scale) as i32;
-    let zoom_x = x;
-    x += zoom_w;
-    push(&mut x, Tool::ZoomIn, d, bw);
-    push(&mut x, Tool::FitPage, d, bw);
-    push(&mut x, Tool::FitWidth, d, bw);
-    sep(&mut x, cv);
-    push(&mut x, Tool::AddText, d, bw);
-    push(&mut x, Tool::EditText, d, bw);
-    push(&mut x, Tool::Sign, d, bw);
-    push(&mut x, Tool::Image, d, bw);
-    sep(&mut x, cv);
-    push(&mut x, Tool::Note, d, bw);
-    push(&mut x, Tool::Pen, d, bw);
-    push(&mut x, Tool::Rect, d, bw);
-    push(&mut x, Tool::Ellipse, d, bw);
-    push(&mut x, Tool::Arrow, d, bw);
-    push(&mut x, Tool::Cover, d, bw);
-    sep(&mut x, cv);
-    // Measure dropdown button.
-    push(&mut x, Tool::Measure, d, bw + (10.0 * scale) as i32);
-    push(&mut x, Tool::MeasureList, d, bw);
-    // Right side: outlines, spread, reading theme, print, reload, search, layers, settings.
-    // Anchored from the right so left-side tools (`AddText`) and `Settings` never shift.
-    let mut rx = w - (6.0 * scale) as i32 - bw;
-    items.push((Tool::Settings, (rx, y0, rx + bw, y0 + bh), true));
-    rx -= bw;
-    items.push((Tool::Layers, (rx, y0, rx + bw, y0 + bh), d && st.has_layers));
-    rx -= bw;
-    items.push((Tool::Search, (rx, y0, rx + bw, y0 + bh), d));
-    rx -= bw;
-    items.push((Tool::Reload, (rx, y0, rx + bw, y0 + bh), d));
-    let left_limit = x + (8.0 * scale) as i32;
-    if rx - bw >= left_limit {
-        rx -= bw;
-        items.push((Tool::Print, (rx, y0, rx + bw, y0 + bh), d));
-    }
-    if rx - bw >= left_limit {
-        rx -= bw;
-        items.push((Tool::PageTheme, (rx, y0, rx + bw, y0 + bh), d));
-    }
-    if rx - bw >= left_limit {
-        rx -= bw;
-        items.push((Tool::Spread, (rx, y0, rx + bw, y0 + bh), d));
-    }
-    if rx - bw >= left_limit {
-        rx -= bw;
-        items.push((Tool::Outlines, (rx, y0, rx + bw, y0 + bh), d));
-    }
 
     let hover = mouse.and_then(|(mx, my)| {
         let (mx, my) = (mx as i32, my as i32);
@@ -3456,16 +4306,7 @@ pub fn draw_toolbar_at(
             .map(|(t, _, on)| (*t, *on))
     });
     for (t, r, on) in &items {
-        let active = match t {
-            Tool::Thumbs => st.thumbs_on,
-            Tool::Outlines => st.outlines_on,
-            Tool::Spread => st.page_layout != crate::layout::PageLayout::Single,
-            Tool::PageTheme => st.page_theme != crate::viewer::PageTheme::Normal,
-            Tool::Layers => st.layers_on,
-            Tool::MeasureList => st.measures_on,
-            Tool::Search => st.search_on,
-            _ => st.placing == Some(*t),
-        };
+        let active = is_tool_active(*t);
         let over = hover == Some((*t, true)) && *on;
         if *t == Tool::PageField {
             let fx0 = r.0 as f32 + 4.0 * scale;
@@ -3542,17 +4383,19 @@ pub fn draw_toolbar_at(
             cv.circle(r.2 as f32 - 7.5 * scale, r.1 as f32 + 6.5 * scale, 2.8 * scale, 0xF5B041);
         }
     }
-    // Zoom percentage pill.
+    // Zoom percentage pill (only drawn when it fits without colliding).
     if d {
-        let label = format!("{:.0}%", st.zoom_pct);
-        let size = 12.5 * scale;
-        let lw = text.width(&label, size);
-        let base = (y0 + y0 + bh) as f32 / 2.0 + size * 0.36;
-        text.draw(cv, zoom_x as f32 + (zoom_w as f32 - lw) / 2.0, base, &label, size, TEXT);
+        if let Some(zoom_x) = zoom_x_drawn {
+            let label = format!("{:.0}%", st.zoom_pct);
+            let size = 12.5 * scale;
+            let lw = text.width(&label, size);
+            let base = (y0 + y0 + bh) as f32 / 2.0 + size * 0.36;
+            text.draw(cv, zoom_x as f32 + (zoom_w as f32 - lw) / 2.0, base, &label, size, TEXT);
+        }
     }
     // Tooltip under hovered button.
     if let Some((t, _)) = hover {
-        let bar = Toolbar { items: items.clone() };
+        let bar = Toolbar { items: items.clone(), overflow: Vec::new() };
         if let Some((_, r, _)) = bar.item_at(mouse.unwrap().0, mouse.unwrap().1) {
             let tip = t.tip();
             let size = 12.0 * scale;
@@ -3571,7 +4414,7 @@ pub fn draw_toolbar_at(
             );
         }
     }
-    Toolbar { items }
+    Toolbar { items, overflow }
 }
 
 // ----------------------------------------------------------------------
@@ -4111,6 +4954,9 @@ pub struct Menu {
     pub rect: IRect,
     item_h: i32,
     pad_y: i32,
+    cols: usize,
+    rows: usize,
+    col_w: i32,
     pub selected: Option<usize>,
 }
 
@@ -4119,25 +4965,57 @@ impl Menu {
         let size = 13.0 * scale;
         let item_h = (28.0 * scale) as i32;
         let pad_y = (5.0 * scale) as i32;
-        let w = items
+        let margin = (6.0 * scale) as i32;
+        let col_w = items
             .iter()
             .map(|s| text.width(s, size) as i32)
             .max()
             .unwrap_or(0)
             .max((anchor.2 - anchor.0) as i32)
             + (30.0 * scale) as i32;
-        let h = item_h * items.len().min(12) as i32 + 2 * pad_y;
-        let margin = (6.0 * scale) as i32;
+        let avail_h = (area.1 - 2 * margin - 2 * pad_y).max(item_h);
+        let max_rows_vert = (avail_h / item_h).max(1) as usize;
+        let below_h = (area.1 - margin - (anchor.3 as i32 + margin) - 2 * pad_y).max(0);
+        let rows_below = (below_h / item_h) as usize;
+
+        let (cols, rows) = if items.len() <= 12 && items.len() <= max_rows_vert {
+            (1, items.len().max(1))
+        } else if items.len() <= rows_below.min(20) {
+            (1, items.len().max(1))
+        } else if items.len() > 1 && col_w * 2 <= area.0 - 2 * margin {
+            (2, items.len().div_ceil(2).min(max_rows_vert).max(1))
+        } else {
+            (1, items.len().min(max_rows_vert).max(1))
+        };
+
+        let w = (col_w * cols as i32).min((area.0 - 2 * margin).max(col_w));
+        let col_w = (w / cols as i32).max(1);
+        let h = item_h * rows as i32 + 2 * pad_y;
         let x0 = (anchor.0 as i32).clamp(margin, (area.0 - w - margin).max(margin));
         let mut y0 = anchor.3 as i32 + (6.0 * scale) as i32;
         if y0 + h > area.1 - margin {
-            y0 = (anchor.1 as i32 - h - (6.0 * scale) as i32).max(margin);
+            let above = anchor.1 as i32 - h - (6.0 * scale) as i32;
+            if above >= margin {
+                y0 = above;
+            } else {
+                // Neither side fits fully: keep on the side with more space without covering the anchor if possible.
+                let space_below = area.1 - margin - (anchor.3 as i32 + (6.0 * scale) as i32);
+                let space_above = anchor.1 as i32 - margin - (6.0 * scale) as i32;
+                y0 = if space_below >= space_above {
+                    (area.1 - margin - h).max(margin)
+                } else {
+                    margin
+                };
+            }
         }
         Menu {
             items,
             rect: (x0, y0, x0 + w, y0 + h),
             item_h,
             pad_y,
+            cols,
+            rows,
+            col_w,
             selected,
         }
     }
@@ -4147,7 +5025,12 @@ impl Menu {
         if x < self.rect.0 || x >= self.rect.2 || y < self.rect.1 + self.pad_y || y >= self.rect.3 - self.pad_y {
             return None;
         }
-        let i = ((y - (self.rect.1 + self.pad_y)) / self.item_h) as usize;
+        let col = ((x - self.rect.0) / self.col_w.max(1)) as usize;
+        let row = ((y - (self.rect.1 + self.pad_y)) / self.item_h) as usize;
+        if col >= self.cols || row >= self.rows {
+            return None;
+        }
+        let i = col * self.rows + row;
         (i < self.items.len()).then_some(i)
     }
 
@@ -4162,29 +5045,40 @@ impl Menu {
         let hover = mouse.and_then(|(x, y)| self.hit(x, y));
         let size = 12.5 * scale;
         let inset = 5.0 * scale;
-        for (i, item) in self.items.iter().enumerate().take(12) {
-            let iy = y0 + self.pad_y + self.item_h * i as i32;
+        if self.cols > 1 {
+            for c in 1..self.cols {
+                let dx = x0 + c as i32 * self.col_w;
+                cv.fill(dx, y0 + self.pad_y, dx + 1, y1 - self.pad_y, 0x2E3340);
+            }
+        }
+        let max_vis = self.cols * self.rows;
+        for (i, item) in self.items.iter().enumerate().take(max_vis) {
+            let col = i / self.rows;
+            let row = i % self.rows;
+            let cx0 = x0 + col as i32 * self.col_w;
+            let cx1 = cx0 + self.col_w;
+            let iy = y0 + self.pad_y + self.item_h * row as i32;
             if hover == Some(i) {
                 cv.rrect(
-                    x0 as f32 + inset,
+                    cx0 as f32 + inset,
                     iy as f32 + 1.0 * scale,
-                    x1 as f32 - inset,
+                    cx1 as f32 - inset,
                     (iy + self.item_h) as f32 - 1.0 * scale,
                     5.0 * scale,
                     0x2D4B7A,
                 );
             } else if self.selected == Some(i) {
                 cv.rrect(
-                    x0 as f32 + inset,
+                    cx0 as f32 + inset,
                     iy as f32 + 1.0 * scale,
-                    x1 as f32 - inset,
+                    cx1 as f32 - inset,
                     (iy + self.item_h) as f32 - 1.0 * scale,
                     5.0 * scale,
                     0x2A3649,
                 );
             }
             let tc = if hover == Some(i) { 0xFFFFFF } else { TEXT };
-            text.draw(cv, x0 as f32 + 15.0 * scale, iy as f32 + self.item_h as f32 / 2.0 + size * 0.36, item, size, tc);
+            text.draw(cv, cx0 as f32 + 15.0 * scale, iy as f32 + self.item_h as f32 / 2.0 + size * 0.36, item, size, tc);
         }
     }
 }

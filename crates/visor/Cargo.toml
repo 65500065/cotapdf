@@ -15,7 +15,11 @@ softbuffer = "0.4"
 # Diálogo nativo de abrir fichero (MIT).
 rfd = "0.15"
 # Portapapeles para copiar texto (MIT/Apache).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard = "3.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.4", features = ["wayland-data-control"] }
 
 # macOS: recibir los PDF que manda el Finder (ya la usan rfd y arboard).
 [target.'cfg(target_os = "macos")'.dependencies]

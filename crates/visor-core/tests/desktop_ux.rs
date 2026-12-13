@@ -233,17 +233,22 @@ fn tab_bar_and_toolbar_hit_testing_matches_ci_coords() {
         page_theme: visor_core::PageTheme::Normal,
         goto: None,
         placing: None,
+        overflow_open: false,
+        split_on: false,
     };
     let toolbar = draw_toolbar_at(&mut cv, &mut text, &st, None, tab_h, 1.0);
     // Verify Linux Xvfb CI coordinates match AddText and Settings exactly.
     assert_eq!(toolbar.hit(593.0, 56.0), Some(Tool::AddText));
     assert_eq!(toolbar.hit(1375.0, 56.0), Some(Tool::Settings));
-    // Reload, Print, PageTheme, Spread, and Outlines sit cleanly to the left of Search.
-    assert_eq!(toolbar.hit(1375.0 - 38.0 * 3.0, 56.0), Some(Tool::Reload));
-    assert_eq!(toolbar.hit(1375.0 - 38.0 * 4.0, 56.0), Some(Tool::Print));
-    assert_eq!(toolbar.hit(1375.0 - 38.0 * 5.0, 56.0), Some(Tool::PageTheme));
-    assert_eq!(toolbar.hit(1375.0 - 38.0 * 6.0, 56.0), Some(Tool::Spread));
-    assert_eq!(toolbar.hit(1375.0 - 38.0 * 7.0, 56.0), Some(Tool::Outlines));
+    // Individual Highlight, Underline, and StrikeOut buttons are directly on the toolbar.
+    assert!(toolbar.rect_of(Tool::Highlight).is_some());
+    assert!(toolbar.rect_of(Tool::Underline).is_some());
+    assert!(toolbar.rect_of(Tool::StrikeOut).is_some());
+    // Core right-side tools stay pinned at exact 34px spacing from Settings.
+    assert_eq!(toolbar.hit(1375.0 - 34.0 * 3.0, 56.0), Some(Tool::Reload));
+    assert_eq!(toolbar.hit(1375.0 - 34.0 * 4.0, 56.0), Some(Tool::Print));
+    assert_eq!(toolbar.hit(1375.0 - 34.0 * 5.0, 56.0), Some(Tool::PageTheme));
+    assert_eq!(toolbar.hit(1375.0 - 34.0 * 6.0, 56.0), Some(Tool::Spread));
 
     // Smoke-test welcome screen drawing.
     draw_welcome(&mut cv, &mut text, 1.0);
@@ -280,16 +285,20 @@ fn action_bar_and_style_bar_hit_testing() {
     let cy = ((sb.rect.1 + sb.rect.3) / 2) as f64;
     let mut sb_color = false;
     let mut sb_custom = false;
-    let mut sb_width = false;
+    let mut sb_dec = false;
+    let mut sb_inc = false;
+    let mut sb_slider = false;
     for x in sb.rect.0..sb.rect.2 {
         match sb.hit(x as f64, cy) {
             Some(StyleHit::Color(_)) => sb_color = true,
             Some(StyleHit::CustomColor) => sb_custom = true,
-            Some(StyleHit::Width(_)) => sb_width = true,
+            Some(StyleHit::WidthDec) => sb_dec = true,
+            Some(StyleHit::WidthInc) => sb_inc = true,
+            Some(StyleHit::WidthSlider(_)) => sb_slider = true,
             None => {}
         }
     }
-    assert!(sb_color && sb_custom && sb_width);
+    assert!(sb_color && sb_custom && sb_dec && sb_inc && sb_slider);
 
     // Test HSV <-> RGB <-> HEX roundtrip and live typing/pasting in ColorPickerState.
     assert_eq!(parse_hex("#FF6B00"), Some(0xFF6B00));
@@ -416,11 +425,118 @@ fn sign_pad_localized_and_sign_bar_hit_testing() {
             match eb.hit_action(x as f64, y as f64) {
                 Some(EditorAction::Apply) => saw_apply = true,
                 Some(EditorAction::Cancel) => saw_cancel = true,
-                None => {}
+                _ => {}
             }
         }
     }
     assert!(saw_apply && saw_cancel);
+
+    // Styled inline editor exposes Apply, Cancel, Smaller, SizeMenu, Bigger, and Bold.
+    let ebs = visor_core::ui::draw_inline_editor_styled(
+        &mut cv,
+        &mut text,
+        (120.0, 200.0, 340.0, 226.0),
+        "Invoice #2026",
+        13,
+        None,
+        "",
+        Some(("16 pt", true)),
+        Some(20.0),
+        None,
+        1.0,
+    );
+    assert!(ebs.size_rect().is_some());
+    let (mut a, mut c, mut sm, mut sz, mut bg, mut bd) = (false, false, false, false, false, false);
+    for y in (225..290).step_by(3) {
+        for x in (110..520).step_by(4) {
+            match ebs.hit_action(x as f64, y as f64) {
+                Some(EditorAction::Apply) => a = true,
+                Some(EditorAction::Cancel) => c = true,
+                Some(EditorAction::Smaller) => sm = true,
+                Some(EditorAction::SizeMenu) => sz = true,
+                Some(EditorAction::Bigger) => bg = true,
+                Some(EditorAction::Bold) => bd = true,
+                None => {}
+            }
+        }
+    }
+    assert!(a && c && sm && sz && bg && bd, "missing inline typography buttons: {:?}", (a, c, sm, sz, bg, bd));
+
+    // Floating TextStyleBar exposes Smaller, SizeMenu, Bigger, Bold.
+    let tsb = visor_core::ui::draw_text_style_bar(&mut cv, &mut text, "14 pt", false, None, 1.0);
+    let (mut tsm, mut tsz, mut tbg, mut tbd) = (false, false, false, false);
+    for y in (10..50).step_by(3) {
+        for x in (200..800).step_by(4) {
+            match tsb.hit(x as f64, y as f64) {
+                Some(visor_core::ui::TextStyleHit::Smaller) => tsm = true,
+                Some(visor_core::ui::TextStyleHit::SizeMenu) => tsz = true,
+                Some(visor_core::ui::TextStyleHit::Bigger) => tbg = true,
+                Some(visor_core::ui::TextStyleHit::Bold) => tbd = true,
+                None => {}
+            }
+        }
+    }
+    assert!(tsm && tsz && tbg && tbd);
+}
+
+#[test]
+#[ignore]
+fn render_text_ui_preview() {
+    let Ok(out_path) = std::env::var("COTA_TEXT_UI_PNG") else {
+        return;
+    };
+    let (w, h) = (920usize, 560usize);
+    let mut px = vec![0x262932u32; w * h];
+    let mut text = Text::new(false).expect("system font");
+    {
+        let mut cv = Canvas { px: &mut px, w, h };
+        // Mock PDF paper sheet
+        cv.rrect(116.0, 66.0, 804.0, 526.0, 4.0, 0x16181F);
+        cv.rrect(110.0, 60.0, 798.0, 520.0, 3.0, 0xFFFFFF);
+        text.draw(&mut cv, 150.0, 115.0, "Sample Contract Agreement", 22.0, 0x111827);
+        text.draw(&mut cv, 150.0, 148.0, "Click anywhere on the page to place formatted text.", 13.5, 0x4B5563);
+
+        // Top floating TextStyleBar (shown while AddText is armed)
+        let _ = visor_core::ui::draw_text_style_bar(&mut cv, &mut text, "16 pt", true, Some((485.0, 26.0)), 1.0);
+
+        // Active inline editor box with new compact typography bar + open dropdown menu
+        let eb = visor_core::ui::draw_inline_editor_styled(
+            &mut cv,
+            &mut text,
+            (155.0, 190.0, 420.0, 224.0),
+            "Approved for release — 2026",
+            27,
+            None,
+            "",
+            Some(("18 pt", true)),
+            Some(22.0),
+            Some((365.0, 250.0)),
+            1.0,
+        );
+        if let Some(sr) = eb.size_rect() {
+            let items: Vec<String> = [8, 10, 11, 12, 14, 16, 18, 24, 36, 48]
+                .iter()
+                .map(|s| format!("{s} pt"))
+                .collect();
+            let menu = visor_core::ui::Menu::layout(
+                &text,
+                items,
+                (sr.0 as f64, sr.1 as f64, sr.2 as f64, sr.3 as f64),
+                (w as i32, h as i32),
+                Some(6),
+                1.0,
+            );
+            menu.draw(&mut cv, &mut text, Some((sr.0 as f64 + 20.0, sr.3 as f64 + 120.0)), 1.0);
+        }
+    }
+    let mut pm = visor_core::motor::render::Pixmap::new(w as u32, h as u32);
+    for (i, &c) in px.iter().enumerate() {
+        pm.data[i * 4] = ((c >> 16) & 0xFF) as u8;
+        pm.data[i * 4 + 1] = ((c >> 8) & 0xFF) as u8;
+        pm.data[i * 4 + 2] = (c & 0xFF) as u8;
+        pm.data[i * 4 + 3] = 255;
+    }
+    std::fs::write(&out_path, pm.encode_png()).unwrap();
 }
 
 #[test]
@@ -676,11 +792,15 @@ fn render_visual_preview() {
         view.copy_from_slice(&px[top * w..]);
         let mut vcv = Canvas { px: &mut view, w, h: vh };
         let style = AnnotStyle {
-            markup_color: 0x00A896, // Custom HEX teal
-            markup_width_scale: 1.75,
+            highlight_color: 0x00A896,
+            underline_color: 0x2563EB,
+            underline_width_scale: 1.75,
+            strikeout_color: 0xDC2626,
+            strikeout_width_scale: 1.4,
             draw_color: 0x7C3AED,   // Custom HEX purple
             draw_width_pt: 4.5,
             cover_color: 0xFFFFFF,
+            ..Default::default()
         };
         let sb = draw_style_bar(&mut vcv, &mut text, style, false, None, 1.0);
         let picker = ColorPickerState::open(StyleTarget::Draw, style.draw_color, sb.rect);
@@ -717,6 +837,8 @@ fn render_visual_preview() {
             page_theme: visor_core::PageTheme::Normal,
             goto: None,
             placing: Some(Tool::Pen),
+            overflow_open: false,
+            split_on: false,
         };
         let _ = draw_toolbar_at(&mut cv, &mut text, &st, Some((1261.0, 56.0)), tab_h, 1.0);
     }
@@ -730,4 +852,315 @@ fn render_visual_preview() {
         pm.data[i * 4 + 3] = 255;
     }
     std::fs::write(&out_path, pm.encode_png()).unwrap();
+}
+
+#[test]
+fn responsive_toolbar_never_overlaps_at_any_width() {
+    let mut text = Text::new(false).expect("system font");
+    let st = ToolbarState {
+        has_doc: true,
+        page: 1,
+        pages: 10,
+        zoom_pct: 76.0,
+        dirty: true,
+        can_undo: true,
+        has_layers: true,
+        thumbs_on: false,
+        outlines_on: false,
+        has_outlines: true,
+        layers_on: false,
+        measures_on: false,
+        search_on: false,
+        page_layout: visor_core::PageLayout::Single,
+        page_theme: visor_core::PageTheme::Normal,
+        goto: None,
+        placing: Some(Tool::AddText),
+        overflow_open: false,
+        split_on: false,
+    };
+
+    for scale in [1.0f32, 1.25f32] {
+        let tab_h = TabBar::height(scale) as i32;
+        let h = (tab_h + visor_core::ui::Toolbar::height(scale) as i32 + 40) as usize;
+        for w in [120usize, 240, 360, 480, 640, 760, 900, 1050, 1200, 1280, 1360, 1400, 1600] {
+            let mut px = vec![0u32; w * h];
+            let mut cv = Canvas { px: &mut px, w, h };
+            let tb = draw_toolbar_at(&mut cv, &mut text, &st, None, tab_h, scale);
+            let items = tb.items();
+
+            // Every rendered button must fit within [0, w] and never overlap another button.
+            for (i, (ti, ri, _)) in items.iter().enumerate() {
+                assert!(
+                    ri.0 >= 0 && ri.2 <= w as i32 && ri.0 < ri.2,
+                    "tool {ti:?} out of bounds at w={w} scale={scale}: {ri:?}"
+                );
+                for (tj, rj, _) in &items[i + 1..] {
+                    let overlap_x = ri.0 < rj.2 && rj.0 < ri.2;
+                    let overlap_y = ri.1 < rj.3 && rj.1 < ri.3;
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "toolbar overlap at w={w} scale={scale}: {ti:?} {ri:?} vs {tj:?} {rj:?}"
+                    );
+                }
+            }
+            assert!(tb.rect_of(Tool::Settings).is_some(), "Settings missing at w={w}");
+        }
+    }
+
+    // At 1400px (scale 1.0), exact CI coordinates match AddText and Settings cleanly.
+    let tab_h = TabBar::height(1.0) as i32;
+    let mut px = vec![0u32; 1400 * 120];
+    let mut cv = Canvas { px: &mut px, w: 1400, h: 120 };
+    let tb_ci = draw_toolbar_at(&mut cv, &mut text, &st, None, tab_h, 1.0);
+    assert_eq!(tb_ci.hit(593.0, 56.0), Some(Tool::AddText));
+    assert_eq!(tb_ci.hit(1375.0, 56.0), Some(Tool::Settings));
+
+    // On wide monitors (1560px), all 37 tools fit with zero overflow.
+    let mut px_wide = vec![0u32; 1560 * 120];
+    let mut cv_wide = Canvas { px: &mut px_wide, w: 1560, h: 120 };
+    let tb_wide = draw_toolbar_at(&mut cv_wide, &mut text, &st, None, tab_h, 1.0);
+    assert!(tb_wide.overflow().is_empty());
+    assert!(tb_wide.rect_of(Tool::Overflow).is_none());
+
+    // At 760px (scale 1.0), overflow button appears and exposes hidden tools cleanly in a menu.
+    let mut px_narrow = vec![0u32; 760 * 500];
+    let mut cv_narrow = Canvas { px: &mut px_narrow, w: 760, h: 500 };
+    let tb_narrow = draw_toolbar_at(&mut cv_narrow, &mut text, &st, None, tab_h, 1.0);
+    let ov_rect = tb_narrow.rect_of(Tool::Overflow).expect("overflow button at w=760");
+    assert_eq!(
+        tb_narrow.hit((ov_rect.0 + ov_rect.2) as f64 * 0.5, (ov_rect.1 + ov_rect.3) as f64 * 0.5),
+        Some(Tool::Overflow)
+    );
+    let ov_tools: Vec<Tool> = tb_narrow.overflow().iter().map(|&(t, _)| t).collect();
+    assert!(ov_tools.contains(&Tool::AddText));
+    assert!(ov_tools.contains(&Tool::Measure));
+    assert!(ov_tools.contains(&Tool::Print));
+    assert!(ov_tools.contains(&Tool::Outlines));
+
+    // Build overflow Menu on a 760x500 window and verify it fits completely inside bounds.
+    let labels: Vec<String> = ov_tools.iter().map(|t| t.label().to_string()).collect();
+    let menu = visor_core::ui::Menu::layout(
+        &text,
+        labels,
+        (ov_rect.0 as f64, ov_rect.1 as f64, ov_rect.2 as f64, ov_rect.3 as f64),
+        (760, 500),
+        Some(0),
+        1.0,
+    );
+    assert!(menu.rect.0 >= 0 && menu.rect.2 <= 760);
+    assert!(menu.rect.1 >= 0 && menu.rect.3 <= 500);
+    menu.draw(&mut cv_narrow, &mut text, None, 1.0);
+}
+
+#[test]
+fn settings_menu_with_auto_layers_preserves_ci_language_coords() {
+    let mut text = Text::new(false).expect("system font");
+    let tab_h = TabBar::height(1.0) as i32;
+    let mut px = vec![0u32; 1400 * 900];
+    let mut cv = Canvas { px: &mut px, w: 1400, h: 900 };
+    let st = ToolbarState {
+        has_doc: true,
+        page: 0,
+        pages: 2,
+        zoom_pct: 100.0,
+        has_layers: true,
+        ..Default::default()
+    };
+    let tb = draw_toolbar_at(&mut cv, &mut text, &st, None, tab_h, 1.0);
+    let r = tb.rect_of(Tool::Settings).expect("settings button");
+    let mut items: Vec<String> = visor_core::i18n::Lang::ALL
+        .iter()
+        .map(|l| format!("Language: {}", l.native_name()))
+        .collect();
+    items.push("Auto-open Layers: Off".to_string());
+    let menu = visor_core::ui::Menu::layout(
+        &text,
+        items,
+        (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64),
+        (1400, 900),
+        Some(0),
+        1.0,
+    );
+    // Exact Linux Xvfb CI click coordinate (1320, 130) must still select Español (index 1).
+    assert_eq!(menu.hit(1320.0, 130.0), Some(1));
+    // Auto-open Layers toggle is the last row (index 6) and must be clickable.
+    let last_y = menu.rect.3 as f64 - 14.0;
+    let mid_x = (menu.rect.0 + menu.rect.2) as f64 * 0.5;
+    assert_eq!(menu.hit(mid_x, last_y), Some(6));
+}
+
+#[test]
+fn rotate_current_page_cw_and_ccw_with_undo() {
+    let path = temp_pdf_path("rotate_cw_ccw");
+    std::fs::write(&path, build_pdf(&["Portrait page 1", "Portrait page 2"])).unwrap();
+
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    let mut fb = vec![0u32; 800 * 600];
+    let _ = v.render(&mut fb, 800, 600);
+    // Initial US Letter portrait: `page_aspect` is height / width (792 / 612 > 1.0).
+    let initial_aspect = v.page_aspect(0);
+    assert!(initial_aspect > 1.0);
+
+    // Rotate 90° CW -> landscape (612 / 792 < 1.0).
+    v.rotate_pages(&[0], 90).unwrap();
+    assert!(v.is_dirty());
+    assert!(v.page_aspect(0) < 1.0);
+    assert!(v.page_aspect(1) > 1.0);
+
+    // Rotate 90° CCW -> back to portrait.
+    v.rotate_pages(&[0], -90).unwrap();
+    assert!(v.page_aspect(0) > 1.0);
+
+    // Rotate 90° CCW again (270°) -> landscape again, and Undo restores portrait.
+    v.rotate_pages(&[0], -90).unwrap();
+    assert!(v.page_aspect(0) < 1.0);
+    v.undo().unwrap();
+    assert!(v.page_aspect(0) > 1.0);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn split_view_independent_panes_and_dual_render() {
+    let path = temp_pdf_path("split_view");
+    std::fs::write(
+        &path,
+        build_pdf(&["Intro page 1", "Body page 2", "Methods page 3", "Results page 4", "References page 5"]),
+    )
+    .unwrap();
+
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    let mut active_fb = vec![0u32; 500 * 600];
+    let mut full_fb = vec![0u32; 1004 * 600];
+    let _ = v.render(&mut active_fb, 500, 600);
+    assert_eq!(v.split_mode(), visor_core::SplitMode::Off);
+    assert_eq!(v.current_page(), 0);
+
+    // Enable Side-by-side Split View and move pane 1 independently to page 4 (References).
+    v.set_split_mode(visor_core::SplitMode::Vertical);
+    assert_eq!(v.split_mode(), visor_core::SplitMode::Vertical);
+    v.with_pane(1, |v| {
+        v.set_viewport(500, 600);
+        v.goto_page(4);
+        v.zoom_at(1.35, 250.0, 300.0);
+    });
+    assert_eq!(v.pane_page(0), 0);
+    assert_eq!(v.pane_page(1), 4);
+    let zoom0 = v.zoom();
+    let zoom1 = v.with_pane(1, |v| v.zoom());
+    assert!((zoom1 - zoom0).abs() > 0.1, "each split pane should maintain independent zoom");
+
+    // Render both panes simultaneously without overlap or panic.
+    let _ = v.render_split_strided(&mut active_fb, 500, 600, &mut full_fb[504..], 1004, 500, 600);
+    assert!(active_fb.iter().any(|&p| p != 0));
+
+    // Focus pane 1 and verify active page switches cleanly, then switch to Horizontal and Off.
+    v.focus_pane(1);
+    assert_eq!(v.active_pane(), 1);
+    assert_eq!(v.current_page(), 4);
+    v.set_split_mode(visor_core::SplitMode::Horizontal);
+    assert_eq!(v.current_page(), 4);
+    v.set_split_mode(visor_core::SplitMode::Off);
+    assert_eq!(v.active_pane(), 0);
+    assert_eq!(v.current_page(), 0);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn tab_bar_handles_hundreds_of_open_tabs() {
+    let mut text = Text::new(false).expect("system font");
+    let names: Vec<String> = (0..150).map(|i| format!("paper_{i:03}.pdf")).collect();
+    let items: Vec<TabItem<'_>> = names
+        .iter()
+        .enumerate()
+        .map(|(i, s)| TabItem {
+            title: s.as_str(),
+            dirty: i == 92,
+            active: i == 92,
+        })
+        .collect();
+    let w = 1200usize;
+    let h = TabBar::height(1.0) as usize;
+    let mut px = vec![0u32; w * h];
+    let mut cv = Canvas { px: &mut px, w, h };
+    let bar = draw_tab_bar(&mut cv, &mut text, &items, None, 1.0);
+    // Active tab 92 must be visible and clickable inside the 1200px bar.
+    let found_active = (0..w).step_by(8).any(|x| bar.hit(x as f64, 18.0) == Some(TabHit::Select(92)));
+    assert!(found_active, "active tab #92 should be visible in sliding tab strip");
+    let found_new = (0..w).step_by(8).any(|x| bar.hit(x as f64, 18.0) == Some(TabHit::NewTab));
+    assert!(found_new, "'+' new tab button should remain visible with 150 open tabs");
+}
+
+#[test]
+fn drag_select_starts_immediately_near_text_and_copies() {
+    let path = temp_pdf_path("drag_select_copy");
+    std::fs::write(&path, build_pdf(&["Hello copy world"])).unwrap();
+
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    v.set_viewport(800, 600);
+    // Do NOT wait for background text prefetch: select_start must load page text on demand.
+    // Find the line box on screen, then start a drag 4px to the left of the first glyph (used to fail at 0.5pt!).
+    let mut found = None;
+    for y in (40..250).step_by(6) {
+        for x in (100..500).step_by(8) {
+            if let Some((_, _, _, bx)) = v.text_line_at(x as f64, y as f64) {
+                found = Some(bx);
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let bx = found.expect("text line box on page");
+    let mid_y = (bx.1 + bx.3) * 0.5;
+    assert!(
+        v.select_start(bx.0 - 4.0, mid_y),
+        "drag selection should start cleanly even a few pixels before the first letter"
+    );
+    v.select_to(bx.2 + 4.0, mid_y);
+    assert!(v.has_selection());
+    assert_eq!(v.selection_page_span(), Some(1));
+    let copied = v.selection_text_now().expect("selection text");
+    assert_eq!(copied, "Hello copy world");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn per_tool_markup_styles_and_freehand_scanned_highlighter() {
+    let mut style = AnnotStyle::default();
+    // Each markup tool keeps its own completely independent color and thickness.
+    style.set_color_for(StyleTarget::Highlight, 0x34D399);
+    style.set_color_for(StyleTarget::Underline, 0x2563EB);
+    style.set_color_for(StyleTarget::StrikeOut, 0xEF4444);
+    assert_eq!(style.color_for(StyleTarget::Highlight), 0x34D399);
+    assert_eq!(style.color_for(StyleTarget::Underline), 0x2563EB);
+    assert_eq!(style.color_for(StyleTarget::StrikeOut), 0xEF4444);
+
+    // Continuous value-based thickness meter works independently for each tool.
+    style.set_width_t_for(StyleTarget::Highlight, 0.5); // 20 pt
+    style.set_width_t_for(StyleTarget::Underline, 0.8); // 2.5x
+    style.set_width_t_for(StyleTarget::StrikeOut, 0.2); // 1.0x
+    assert!((style.highlight_width_pt - 20.0).abs() < 0.1);
+    assert!((style.underline_width_scale - 2.5).abs() < 0.05);
+    assert!((style.strikeout_width_scale - 1.0).abs() < 0.05);
+
+    // Freehand highlighter works on a blank / scanned PDF page with zero selectable text.
+    let path = temp_pdf_path("scanned_highlight");
+    std::fs::write(&path, build_pdf(&[""])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    v.set_viewport(800, 600);
+    // Clicking blank space does not start text selection, so Highlight falls back to freehand ink.
+    assert!(!v.select_start(200.0, 200.0));
+    let stroke = [Pt::new(100.0, 500.0), Pt::new(260.0, 500.0)];
+    v.add_pen_stroke(0, &stroke, style.highlight_width_pt, style.highlight_rgb(), true)
+        .unwrap();
+    assert!(v.is_dirty());
+    let annots = v.annotations(0);
+    assert_eq!(annots.len(), 1);
+    assert_eq!(annots[0].subtype, "Ink");
+
+    let _ = std::fs::remove_file(&path);
 }

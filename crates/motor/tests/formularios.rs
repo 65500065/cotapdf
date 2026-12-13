@@ -135,3 +135,41 @@ fn detecta_pdfs_firmados() {
     assert!(!motor::forms::is_signed(&pdf("/AcroForm << /Fields [6 0 R] >>")));
     assert!(!motor::forms::is_signed(&pdf("")));
 }
+
+#[test]
+fn rellena_con_tamano_de_letra() {
+    let d = doc();
+    let fs = fields(&d);
+    let id = find(&fs, "nombre").id;
+    let bytes = motor::forms::fill_styled(&d, &[(id, Value::Text("Hola".into()))], Some(18.0), true).unwrap();
+    assert!(bytes.windows(14).any(|w| w == b"Helvetica-Bold"));
+    let d2 = Document::from_bytes(bytes).unwrap();
+    let f = fields(&d2).into_iter().find(|f| f.id == id).unwrap();
+    assert_eq!(f.value, "Hola");
+    assert!(f.da.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w == ["18", "Tf"]), "{}", f.da);
+}
+
+#[test]
+fn texto_libre_en_negrita() {
+    let d = doc();
+    let b = motor::annot::add_free_text_styled(&d, 0, motor::render::geom::Pt::new(100.0, 500.0), "Hola", 14.0, [0.0, 0.0, 0.0], true).unwrap();
+    assert!(b.windows(14).any(|w| w == b"Helvetica-Bold"));
+    assert!(motor::annot::da_is_bold("/HeBo 14 Tf 0 0 0 rg"));
+    assert!(!motor::annot::da_is_bold("/Helv 14 Tf 0 0 0 rg"));
+}
+
+#[test]
+fn cambia_estilo_de_texto_ya_puesto() {
+    use motor::annot::{add_free_text, free_text_style, set_contents_styled};
+    let d = doc();
+    let b = add_free_text(&d, 0, motor::render::geom::Pt::new(100.0, 500.0), "Hola", 12.0, [0.0, 0.0, 0.0]).unwrap();
+    let d2 = Document::from_bytes(b).unwrap();
+    let id = motor::annot::list(&d2, 0).unwrap().into_iter().find(|a| a.subtype == "FreeText").unwrap().id;
+    assert_eq!(free_text_style(&d2, id), Some((12.0, false)));
+    let b = set_contents_styled(&d2, id, "Hola otra vez", Some((18.0, true))).unwrap();
+    let d3 = Document::from_bytes(b).unwrap();
+    assert_eq!(free_text_style(&d3, id), Some((18.0, true)));
+    // Cambiar solo el texto conserva el estilo.
+    let b = set_contents_styled(&d3, id, "Adiós", None).unwrap();
+    assert_eq!(free_text_style(&Document::from_bytes(b).unwrap(), id), Some((18.0, true)));
+}

@@ -249,11 +249,12 @@ fn build_free_text_ap(
     text: &str,
     size: f64,
     rgb: [f32; 3],
+    bold: bool,
 ) -> ([f64; 4], Object) {
     let clean = text.replace('\r', "");
     let mut lines: Vec<String> = Vec::new();
     for para in clean.split('\n') {
-        if para.is_empty() || crate::forms::text_width(para, size) <= max_w {
+        if para.is_empty() || crate::forms::text_width_b(para, size, bold) <= max_w {
             lines.push(para.to_string());
             continue;
         }
@@ -263,7 +264,7 @@ fn build_free_text_ap(
                 cur.push_str(word);
             } else {
                 let candidate = format!("{cur} {word}");
-                if crate::forms::text_width(&candidate, size) <= max_w {
+                if crate::forms::text_width_b(&candidate, size, bold) <= max_w {
                     cur = candidate;
                 } else {
                     lines.push(std::mem::take(&mut cur));
@@ -276,7 +277,7 @@ fn build_free_text_ap(
     let lead = size * 1.25;
     let w = lines
         .iter()
-        .map(|l| crate::forms::text_width(l, size))
+        .map(|l| crate::forms::text_width_b(l, size, bold))
         .fold(0.0f64, f64::max)
         + 4.0;
     let h = lead * lines.len().max(1) as f64 + 2.0;
@@ -298,13 +299,19 @@ fn build_free_text_ap(
     let mut helv = Dict::new();
     helv.insert(b"Type".to_vec(), Object::Name(b"Font".to_vec()));
     helv.insert(b"Subtype".to_vec(), Object::Name(b"Type1".to_vec()));
-    helv.insert(b"BaseFont".to_vec(), Object::Name(b"Helvetica".to_vec()));
+    let base: &[u8] = if bold { b"Helvetica-Bold" } else { b"Helvetica" };
+    helv.insert(b"BaseFont".to_vec(), Object::Name(base.to_vec()));
     helv.insert(b"Encoding".to_vec(), Object::Name(b"WinAnsiEncoding".to_vec()));
     let mut fonts = Dict::new();
     fonts.insert(b"Helv".to_vec(), Object::Dict(helv));
     let mut res = Dict::new();
     res.insert(b"Font".to_vec(), Object::Dict(fonts));
     (rect, appearance(rect, &c, res))
+}
+
+/// El /DA pide Helvetica negrita (`/HeBo`, o un nombre con «Bold»).
+pub fn da_is_bold(da: &str) -> bool {
+    da.split_whitespace().any(|t| t == "/HeBo" || (t.starts_with('/') && t.contains("Bold")))
 }
 
 /// Parses font size and RGB color from a FreeText `/DA` string (e.g. `"/Helv 12 Tf 0.000 0.000 0.000 rg"`).
@@ -334,6 +341,11 @@ fn parse_free_text_da(da: &str) -> (f64, [f32; 3]) {
 
 /// Writes free text onto a page (`at` is top-left corner, `size` in points).
 pub fn add_free_text(doc: &Document, page: usize, at: Pt, text: &str, size: f64, rgb: [f32; 3]) -> Result<Vec<u8>> {
+    add_free_text_styled(doc, page, at, text, size, rgb, false)
+}
+
+/// Como [`add_free_text`], en negrita si `bold` (queda como «/HeBo» en su /DA).
+pub fn add_free_text_styled(doc: &Document, page: usize, at: Pt, text: &str, size: f64, rgb: [f32; 3], bold: bool) -> Result<Vec<u8>> {
     if text.trim().is_empty() {
         return Err(Error::invalid("no hay texto"));
     }
@@ -342,14 +354,15 @@ pub fn add_free_text(doc: &Document, page: usize, at: Pt, text: &str, size: f64,
     }
     let pg = doc.page(page)?;
     let max_w = (pg.crop_box.x1 - at.x as f64 - 12.0).max(120.0);
-    let (rect, ap_obj) = build_free_text_ap(at.x as f64, at.y as f64, max_w, text, size, rgb);
+    let (rect, ap_obj) = build_free_text_ap(at.x as f64, at.y as f64, max_w, text, size, rgb, bold);
     let color = format!("{:.3} {:.3} {:.3}", rgb[0], rgb[1], rgb[2]);
 
     let mut up = Update::new(doc);
     let ap = up.add(ap_obj);
     let mut a = base_annot(b"FreeText", rect, rgb, pg.id);
     a.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(text)));
-    a.insert(b"DA".to_vec(), Object::String(format!("/Helv {size} Tf {color} rg").into_bytes()));
+    let font = if bold { "HeBo" } else { "Helv" };
+    a.insert(b"DA".to_vec(), Object::String(format!("/{font} {size} Tf {color} rg").into_bytes()));
     a.insert(b"IT".to_vec(), Object::Name(b"FreeTextTypeWriter".to_vec()));
     let mut bs = Dict::new();
     bs.insert(b"W".to_vec(), Object::Int(0));
@@ -753,8 +766,26 @@ pub fn translate(doc: &Document, id: ObjRef, dx: f64, dy: f64) -> Result<Vec<u8>
     up.apply(doc)
 }
 
+/// Tamaño de letra y negrita de una caja de texto (`FreeText`), leídos de su /DA.
+pub fn free_text_style(doc: &Document, id: ObjRef) -> Option<(f64, bool)> {
+    let obj = doc.get(id).ok()?;
+    let d = obj.as_dict()?;
+    let da = d
+        .get(b"DA")
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(|o| o.as_string().map(|b| String::from_utf8_lossy(b).into_owned()))
+        .unwrap_or_default();
+    Some((parse_free_text_da(&da).0, da_is_bold(&da)))
+}
+
 /// Updates an annotation's `/Contents` (and regenerates `/AP` + `/Rect` for `FreeText` boxes).
 pub fn set_contents(doc: &Document, id: ObjRef, text: &str) -> Result<Vec<u8>> {
+    set_contents_styled(doc, id, text, None)
+}
+
+/// Como [`set_contents`]; en una caja de texto, `style` = (tamaño, negrita)
+/// nuevos (`None`: los que ya tenía).
+pub fn set_contents_styled(doc: &Document, id: ObjRef, text: &str, style: Option<(f64, bool)>) -> Result<Vec<u8>> {
     writable(doc)?;
     let obj = doc.get(id)?;
     let mut d = obj.as_dict().cloned().ok_or_else(|| Error::invalid("no es una anotación"))?;
@@ -775,11 +806,19 @@ pub fn set_contents(doc: &Document, id: ObjRef, text: &str) -> Result<Vec<u8>> {
                 .and_then(|o| doc.resolve(o).ok())
                 .and_then(|o| o.as_string().map(|b| String::from_utf8_lossy(b).into_owned()))
                 .unwrap_or_default();
-            let (size, rgb) = parse_free_text_da(&da_str);
+            let (mut size, rgb) = parse_free_text_da(&da_str);
+            let mut bold = da_is_bold(&da_str);
+            if let Some((s, b)) = style {
+                size = s;
+                bold = b;
+                let font = if bold { "HeBo" } else { "Helv" };
+                let da = format!("/{font} {size} Tf {:.3} {:.3} {:.3} rg", rgb[0], rgb[1], rgb[2]);
+                d.insert(b"DA".to_vec(), Object::String(da.into_bytes()));
+            }
             let x0 = old_rect[0].min(old_rect[2]);
             let y1 = old_rect[1].max(old_rect[3]);
             let max_w = (old_rect[2] - old_rect[0]).abs().max(420.0);
-            let (new_rect, ap_obj) = build_free_text_ap(x0, y1, max_w, text, size, rgb);
+            let (new_rect, ap_obj) = build_free_text_ap(x0, y1, max_w, text, size, rgb, bold);
             let ap = up.add(ap_obj);
             d.insert(b"Rect".to_vec(), Object::Array(new_rect.iter().map(|&v| real(v)).collect()));
             set_ap(&mut d, ap);

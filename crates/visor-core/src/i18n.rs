@@ -253,29 +253,59 @@ fn detect_macos_lang() -> Option<Lang> {
     None
 }
 
-/// Resolves the settings file path, preferring a sibling `cota-settings.txt`
-/// next to the executable for portable mode.
-pub fn settings_path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let portable = dir.join("cota-settings.txt");
-            if portable.exists() {
-                return Some(portable);
+fn env_non_empty(name: &str) -> Option<PathBuf> {
+    let val = std::env::var_os(name)?;
+    if val.to_string_lossy().trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(val))
+    }
+}
+
+/// Returns the portable directory if `cota-settings.txt` exists beside the
+/// running binary (or beside the `.AppImage` file on Linux).
+fn portable_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = env_non_empty("APPIMAGE") {
+        if let Some(dir) = appimage.parent() {
+            if dir.join("cota-settings.txt").exists() {
+                return Some(dir.to_path_buf());
             }
         }
     }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("cota-settings.txt").exists() {
+                return Some(dir.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the settings file path:
+/// 1. `$COTA_CONFIG_DIR/settings.txt` when `COTA_CONFIG_DIR` is set and non-empty.
+/// 2. Sibling `cota-settings.txt` next to the executable (or `$APPIMAGE`) for portable mode.
+/// 3. OS-standard location (`%APPDATA%\CotaPDF`, `~/Library/Application Support/CotaPDF`,
+///    or `$XDG_CONFIG_HOME/cotapdf` / `~/.config/cotapdf` on Linux/Unix).
+pub fn settings_path() -> Option<PathBuf> {
+    if let Some(dir) = env_non_empty("COTA_CONFIG_DIR") {
+        return Some(dir.join("settings.txt"));
+    }
+    if let Some(dir) = portable_dir() {
+        return Some(dir.join("cota-settings.txt"));
+    }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(dir) = std::env::var("APPDATA") {
-            return Some(PathBuf::from(dir).join("CotaPDF").join("settings.txt"));
+        if let Some(dir) = env_non_empty("APPDATA") {
+            return Some(dir.join("CotaPDF").join("settings.txt"));
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = env_non_empty("HOME") {
             return Some(
-                PathBuf::from(home)
-                    .join("Library")
+                home.join("Library")
                     .join("Application Support")
                     .join("CotaPDF")
                     .join("settings.txt"),
@@ -284,19 +314,37 @@ pub fn settings_path() -> Option<PathBuf> {
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_os = "android")))]
     {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            return Some(PathBuf::from(xdg).join("cotapdf").join("settings.txt"));
+        if let Some(xdg) = env_non_empty("XDG_CONFIG_HOME") {
+            return Some(xdg.join("cotapdf").join("settings.txt"));
         }
-        if let Ok(home) = std::env::var("HOME") {
-            return Some(
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("cotapdf")
-                    .join("settings.txt"),
-            );
+        if let Some(home) = env_non_empty("HOME") {
+            return Some(home.join(".config").join("cotapdf").join("settings.txt"));
         }
     }
     None
+}
+
+/// Directory for runtime state (error logs, backups, recovery snapshots, saved signatures).
+/// Always honors `COTA_CONFIG_DIR`, portable mode (`<dir>/cota-data`), and `XDG_CONFIG_HOME`.
+pub fn state_dir() -> Option<PathBuf> {
+    if let Some(dir) = env_non_empty("COTA_CONFIG_DIR") {
+        return Some(dir);
+    }
+    if let Some(dir) = portable_dir() {
+        return Some(dir.join("cota-data"));
+    }
+    settings_path().and_then(|p| p.parent().map(PathBuf::from))
+}
+
+/// Previous state directory (`MotorPDF`) used by older releases; checked only as a
+/// read-only migration fallback for saved signatures when `COTA_CONFIG_DIR` is not set.
+pub fn legacy_state_dir() -> Option<PathBuf> {
+    if env_non_empty("COTA_CONFIG_DIR").is_some() || portable_dir().is_some() {
+        return None;
+    }
+    let base = env_non_empty("APPDATA")
+        .or_else(|| env_non_empty("HOME").map(|h| h.join(".config")))?;
+    Some(base.join("MotorPDF"))
 }
 
 /// Reads a single `key=value` entry from the persistent settings file.
@@ -361,5 +409,23 @@ mod tests {
         set_in_memory(Lang::De);
         assert_eq!(pick("Open", "Abrir", "Öffnen", "Ouvrir", "Abrir", "Apri"), "Öffnen");
         set_in_memory(prev);
+    }
+
+    #[test]
+    fn cota_config_dir_overrides_settings_and_state() {
+        let dir = std::env::temp_dir().join("cota_cfg_override_test");
+        let prev = std::env::var_os("COTA_CONFIG_DIR");
+        // SAFETY: isolated unit test restoring the variable immediately.
+        unsafe { std::env::set_var("COTA_CONFIG_DIR", &dir) };
+        let sp = settings_path();
+        let sd = state_dir();
+        let legacy = legacy_state_dir();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("COTA_CONFIG_DIR", v) },
+            None => unsafe { std::env::remove_var("COTA_CONFIG_DIR") },
+        }
+        assert_eq!(sp, Some(dir.join("settings.txt")));
+        assert_eq!(sd, Some(dir));
+        assert_eq!(legacy, None);
     }
 }

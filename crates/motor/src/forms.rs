@@ -373,9 +373,28 @@ fn parse_da(da: &str) -> (f64, String) {
     (size, color)
 }
 
+/// El mismo /DA con otro tamaño de letra ("/Helv 0 Tf 0 g" → "/Helv 14 Tf 0 g").
+fn with_da_size(da: &str, size: f64) -> String {
+    let mut toks: Vec<String> = da.split_whitespace().map(str::to_string).collect();
+    match toks.iter().position(|t| t == "Tf") {
+        Some(i) if i >= 1 => toks[i - 1] = format!("{size}"),
+        _ => {
+            let mut v = vec!["/Helv".to_string(), format!("{size}"), "Tf".to_string()];
+            v.append(&mut toks);
+            toks = v;
+        }
+    }
+    toks.join(" ")
+}
+
 /// Ancho de un texto en Helvetica (medido con su equivalente del sistema).
 pub(crate) fn text_width(s: &str, size: f64) -> f64 {
-    match crate::render::font::helvetica_metrics(false) {
+    text_width_b(s, size, false)
+}
+
+/// Ancho de un texto en Helvetica normal o negrita.
+pub(crate) fn text_width_b(s: &str, size: f64, bold: bool) -> f64 {
+    match crate::render::font::helvetica_metrics(bold) {
         Some(f) => {
             let upm = f.units_per_em.max(1) as f64;
             s.chars()
@@ -387,7 +406,7 @@ pub(crate) fn text_width(s: &str, size: f64) -> f64 {
 }
 
 /// Parte un texto en líneas que quepan en `width`.
-fn wrap(s: &str, size: f64, width: f64) -> Vec<String> {
+fn wrap(s: &str, size: f64, width: f64, bold: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for para in s.split('\n') {
         let mut line = String::new();
@@ -397,7 +416,7 @@ fn wrap(s: &str, size: f64, width: f64) -> Vec<String> {
             } else {
                 format!("{line} {word}")
             };
-            if text_width(&cand, size) <= width || line.is_empty() {
+            if text_width_b(&cand, size, bold) <= width || line.is_empty() {
                 line = cand;
             } else {
                 lines.push(std::mem::take(&mut line));
@@ -454,9 +473,10 @@ fn background(wd: &Dict, doc: &Document, w: f64, h: f64, out: &mut Vec<u8>) {
 }
 
 /// Apariencia de un campo de texto o desplegable con `text`.
-fn text_appearance(doc: &Document, field: &Field, wd: &Dict, rect: [f64; 4], text: &str) -> Object {
+fn text_appearance(doc: &Document, field: &Field, wd: &Dict, rect: [f64; 4], text: &str, size_override: Option<f64>, bold: bool) -> Object {
     let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
     let (da_size, color) = parse_da(&field.da);
+    let da_size = size_override.unwrap_or(da_size);
     let (multiline, comb, password, max_len) = match &field.kind {
         FieldKind::Text {
             multiline,
@@ -479,7 +499,7 @@ fn text_appearance(doc: &Document, field: &Field, wd: &Dict, rect: [f64; 4], tex
         12.0f64.min(h - 2.0 * pad).max(4.0)
     } else {
         let by_h = ((h - 2.0 * pad) * 0.78).clamp(4.0, 14.0);
-        let tw = text_width(&shown, by_h);
+        let tw = text_width_b(&shown, by_h, bold);
         if tw > w - 2.0 * pad && tw > 0.0 {
             (by_h * (w - 2.0 * pad) / tw).max(4.0)
         } else {
@@ -503,8 +523,8 @@ fn text_appearance(doc: &Document, field: &Field, wd: &Dict, rect: [f64; 4], tex
         c.extend_from_slice(b" Tj\n");
     };
     let align_x = |line: &str| match field.align {
-        1 => (w - text_width(line, size)) / 2.0,
-        2 => w - pad - 1.0 - text_width(line, size),
+        1 => (w - text_width_b(line, size, bold)) / 2.0,
+        2 => w - pad - 1.0 - text_width_b(line, size, bold),
         _ => pad + 1.0,
     };
     if comb && max_len.is_some_and(|m| m > 0) {
@@ -514,13 +534,13 @@ fn text_appearance(doc: &Document, field: &Field, wd: &Dict, rect: [f64; 4], tex
         let y = (h - size) / 2.0 + size * 0.22;
         for (i, ch) in shown.chars().take(cells as usize).enumerate() {
             let s = ch.to_string();
-            let x = cw * i as f64 + (cw - text_width(&s, size)) / 2.0;
+            let x = cw * i as f64 + (cw - text_width_b(&s, size, bold)) / 2.0;
             put(&s, x, y, &mut c);
         }
     } else if multiline {
         let lead = size * 1.15;
         let mut y = h - pad - size * 0.95;
-        for line in wrap(&shown, size, w - 2.0 * pad - 2.0) {
+        for line in wrap(&shown, size, w - 2.0 * pad - 2.0, bold) {
             if y < -size {
                 break;
             }
@@ -532,15 +552,21 @@ fn text_appearance(doc: &Document, field: &Field, wd: &Dict, rect: [f64; 4], tex
         put(&shown, align_x(&shown), y, &mut c);
     }
     c.extend_from_slice(b"ET\nQ\nEMC\n");
-    form_xobject(w, h, &c)
+    form_xobject_font(w, h, &c, bold)
 }
 
 /// XObject de formulario con nuestra Helvetica en los recursos.
 fn form_xobject(w: f64, h: f64, content: &[u8]) -> Object {
+    form_xobject_font(w, h, content, false)
+}
+
+/// Igual, con Helvetica negrita si `bold`.
+fn form_xobject_font(w: f64, h: f64, content: &[u8], bold: bool) -> Object {
     let mut helv = Dict::new();
     helv.insert(b"Type".to_vec(), Object::Name(b"Font".to_vec()));
     helv.insert(b"Subtype".to_vec(), Object::Name(b"Type1".to_vec()));
-    helv.insert(b"BaseFont".to_vec(), Object::Name(b"Helvetica".to_vec()));
+    let base: &[u8] = if bold { b"Helvetica-Bold" } else { b"Helvetica" };
+    helv.insert(b"BaseFont".to_vec(), Object::Name(base.to_vec()));
     helv.insert(b"Encoding".to_vec(), Object::Name(b"WinAnsiEncoding".to_vec()));
     let mut fonts = Dict::new();
     fonts.insert(b"MotorHelv".to_vec(), Object::Dict(helv));
@@ -577,6 +603,14 @@ fn check_appearance(w: f64, h: f64) -> Object {
 /// Rellena campos. `changes`: (objeto del campo, valor). Devuelve el PDF
 /// completo nuevo (actualización incremental).
 pub fn fill(doc: &Document, changes: &[(ObjRef, Value)]) -> Result<Vec<u8>> {
+    fill_styled(doc, changes, None, false)
+}
+
+/// Como [`fill`], pero los campos de texto se escriben con letra de `size`
+/// puntos (`None`: la del propio campo) y en negrita si `bold`. El tamaño
+/// queda también en su /DA, para que otros programas lo respeten al volver a
+/// dibujarlo.
+pub fn fill_styled(doc: &Document, changes: &[(ObjRef, Value)], size: Option<f64>, bold: bool) -> Result<Vec<u8>> {
     if doc.is_encrypted() {
         return Err(Error::Unsupported("rellenar PDFs cifrados (todavía)".into()));
     }
@@ -604,6 +638,10 @@ pub fn fill(doc: &Document, changes: &[(ObjRef, Value)]) -> Result<Vec<u8>> {
         match value {
             Value::Text(t) | Value::Choice(t) => {
                 dicts.get_mut(&f.id).unwrap().insert(b"V".to_vec(), Object::String(pdf_text(t)));
+                if let (Some(s), Value::Text(_)) = (size, value) {
+                    let da = with_da_size(&f.da, s);
+                    dicts.get_mut(&f.id).unwrap().insert(b"DA".to_vec(), Object::String(da.into_bytes()));
+                }
                 // Lo que se ve en un desplegable es el texto de la opción.
                 let shown = match &f.kind {
                     FieldKind::Choice { options, .. } => options
@@ -616,7 +654,7 @@ pub fn fill(doc: &Document, changes: &[(ObjRef, Value)]) -> Result<Vec<u8>> {
                 for w in &f.widgets {
                     get(w.id, &mut dicts)?;
                     let wd = dicts[&w.id].clone();
-                    let ap = up.add(text_appearance(doc, f, &wd, w.rect, &shown));
+                    let ap = up.add(text_appearance(doc, f, &wd, w.rect, &shown, size, bold && matches!(value, Value::Text(_))));
                     let mut apd = Dict::new();
                     apd.insert(b"N".to_vec(), Object::Ref(ap));
                     dicts.get_mut(&w.id).unwrap().insert(b"AP".to_vec(), Object::Dict(apd));

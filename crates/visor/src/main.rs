@@ -20,15 +20,15 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_color_picker, draw_inline_editor_at, draw_input_bar_at, draw_link_pill, draw_rgba_preview, EditorAction,
-    EditorBox, draw_search_bar, draw_sign_bar, draw_style_bar, draw_tab_bar, draw_toolbar_at,
+    draw_color_picker, draw_inline_editor_styled, draw_input_bar_at, draw_link_pill, draw_rgba_preview, EditorAction,
+    EditorBox, draw_search_bar, draw_sign_bar, draw_style_bar_for, draw_tab_bar, draw_text_style_bar, draw_toolbar_at,
     draw_welcome_with_recents, format_hex, group_layers, ActionBar, AnnotStyle, ColorPickerLayout,
     ColorPickerState, draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, OutlineAction,
     OutlinePanel, PanelAction, PickerDrag, RecentEntry, Scrollbar, draw_annot_frame, draw_note_popup, handle_at,
     resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, SignBar, SignBarHit,
-    StyleBar, StyleHit, StyleTarget, TabBar, TabHit, TabItem, annot_actions, freetext_actions, SignPad, Text,
-    ThumbAction, Thumbs, Tool, Toolbar, ToolbarState, WelcomeHit, WelcomeHits, ANNOT_PALETTE, COVER_PALETTE,
-    DRAW_WIDTH_PRESETS, MARKUP_WIDTH_PRESETS,
+    StyleBar, StyleHit, StyleTarget, TabBar, TabHit, TabItem, TextStyleBar, TextStyleHit, annot_actions,
+    freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState, WelcomeHit, WelcomeHits,
+    ANNOT_PALETTE, COVER_PALETTE, MARKUP_WIDTH_PRESETS,
 };
 use visor_core::motor::annot::{decode_image, AnnotInfo, ImageData, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource, Trust};
@@ -42,13 +42,14 @@ use visor_core::motor::snap::{Snap, SnapKind};
 use visor_core::motor::render::geom::Pt;
 use visor_core::textedit::TextEdit;
 
+mod firmas;
 mod instancia;
 #[cfg(target_os = "macos")]
 mod macos;
 mod print;
 mod registro;
 mod session;
-use visor_core::{PageLayout, PageTheme, Viewer};
+use visor_core::{PageLayout, PageTheme, SplitMode, Viewer};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
@@ -79,6 +80,54 @@ struct DocTab {
     autosaved_edits: u64,
 }
 
+/// Inactive tab slot: either already open in memory (`Loaded`) or a lazy placeholder (`Pending`)
+/// restored from a previous session so hundreds of open PDFs reopen instantly.
+enum TabSlot {
+    Loaded(Box<DocTab>),
+    Pending { path: PathBuf, title: String },
+}
+
+impl TabSlot {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            TabSlot::Loaded(t) => &t.path,
+            TabSlot::Pending { path, .. } => path,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            TabSlot::Loaded(t) => t.viewer.title(),
+            TabSlot::Pending { title, .. } => title,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        match self {
+            TabSlot::Loaded(t) => t.viewer.is_dirty(),
+            TabSlot::Pending { .. } => false,
+        }
+    }
+}
+
+/// Sub-pane rectangle relative to the document viewport `(0..z.vw, 0..z.vh)`.
+#[derive(Clone, Copy, Debug)]
+struct PaneRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl PaneRect {
+    fn contains(self, x: f64, y: f64) -> bool {
+        x >= self.x as f64
+            && y >= self.y as f64
+            && x < (self.x + self.w) as f64
+            && y < (self.y + self.h) as f64
+    }
+}
+
 fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
@@ -101,10 +150,13 @@ struct App {
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     viewer: Option<Viewer>,
     /// Multi-PDF tabs; slot `active_tab` is `None` while its fields live on `App`.
-    tabs: Vec<Option<DocTab>>,
+    tabs: Vec<Option<TabSlot>>,
     active_tab: usize,
+    /// Recently closed tab paths for `Ctrl+Shift+T` (reopen closed tab).
+    closed_tabs: Vec<PathBuf>,
     tab_bar: Option<TabBar>,
     style_bar: Option<StyleBar>,
+    style_bar_drag: bool,
     sign_bar: Option<SignBar>,
     sign_width: f64,
     color_picker: Option<ColorPickerState>,
@@ -132,6 +184,13 @@ struct App {
     layers: Vec<LayerRow>,
     /// Búfer donde se pinta el documento cuando el panel ocupa parte de la ventana.
     view_buf: Vec<u32>,
+    /// Reusable buffer for the active pane when Split View is enabled.
+    pane_buf: Vec<u32>,
+    /// Split-view divider ratio (`0.2..=0.8`, default `0.5`) and drag state.
+    split_ratio: f32,
+    split_drag: bool,
+    cursor_split: bool,
+    last_divider_click: Option<std::time::Instant>,
     /// Búferes reutilizados para las miniaturas y el panel lateral (evita reservar cada fotograma).
     thumb_buf: Vec<u32>,
     panel_buf: Vec<u32>,
@@ -147,6 +206,8 @@ struct App {
     cursor_field: bool,
     /// Aviso pasajero en la barra de título (p. ej. "Copiado: …").
     status: Arc<std::sync::Mutex<Option<String>>>,
+    /// Multi-page text extracted on a worker thread waiting to be written to the clipboard on the main thread.
+    pending_clip: Arc<std::sync::Mutex<Option<(String, usize)>>>,
     /// Fichero abierto (para guardar).
     path: Option<PathBuf>,
     /// Editando el texto seleccionado: lo que se va escribiendo.
@@ -175,12 +236,30 @@ struct App {
     thumb_press: Option<f64>,
     /// Escribiendo en un campo de texto: (campo, widget, texto).
     field_edit: Option<(usize, usize, TextEdit)>,
+    /// Tamaño de letra para lo que se escribe (puntos); `None`: automático
+    /// (12 en texto libre, el del propio campo en formularios).
+    write_size: Option<f64>,
+    /// Escribir en negrita.
+    write_bold: bool,
+    /// Editando una caja de texto ya puesta: su (tamaño, negrita), que los
+    /// botones A− / A+ / B cambian.
+    free_edit_style: Option<(f64, bool)>,
+    /// Se ha cambiado el tamaño o la negrita mientras se edita el campo actual.
+    size_touched: bool,
+    /// Floating typography bar shown at top of viewport while `Place::Text` is armed.
+    text_style_bar: Option<TextStyleBar>,
+    /// Open font-size dropdown menu: `(has_auto_item, menu)`.
+    size_menu: Option<(bool, Menu)>,
     /// Desplegable abierto de un campo: (campo, menú).
     field_menu: Option<(usize, Menu)>,
     /// Open "Measure" dropdown menu.
     measure_menu: Option<Menu>,
     /// Open "Settings & Language" dropdown menu (anchored to full window).
     settings_menu: Option<Menu>,
+    /// Open responsive toolbar overflow (`»`) menu: `(tools, menu)`.
+    overflow_menu: Option<(Vec<Tool>, Menu)>,
+    /// Whether to automatically open the Layers sidebar when opening a PDF with OCG layers.
+    auto_layers: bool,
     /// Etiqueta de la escala al medir y su botón «Es correcta» (en la vista).
     badge_rect: Option<IRect>,
     badge_btn: Option<IRect>,
@@ -346,6 +425,9 @@ enum Place {
     EditText,
     Sign,
     Image,
+    Highlight,
+    Underline,
+    StrikeOut,
     Note,
     Pen,
     Shape(Shape),
@@ -382,29 +464,36 @@ const SIGN_WIDTH: f64 = 150.0;
 
 /// Fichero donde se recuerda la firma.
 fn signature_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("MotorPDF").join("firma.txt"))
+    registro::carpeta().map(|c| c.join("firma.txt"))
 }
 
 /// Default image placement width in PDF points.
 const DEFAULT_IMAGE_WIDTH: f64 = 220.0;
 
 fn signature_image_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("MotorPDF").join("firma.img"))
+    registro::carpeta().map(|c| c.join("firma.img"))
 }
 
 fn load_signature() -> Option<SavedSignature> {
-    if let Some(img_bytes) = signature_image_path().and_then(|p| std::fs::read(p).ok()) {
-        if let Ok(img) = decode_image(&img_bytes) {
-            return Some(SavedSignature::Image(Arc::new(img)));
+    let img_candidates = [
+        signature_image_path(),
+        visor_core::i18n::legacy_state_dir().map(|d| d.join("firma.img")),
+    ];
+    for path in img_candidates.into_iter().flatten() {
+        if let Ok(img_bytes) = std::fs::read(path) {
+            if let Ok(img) = decode_image(&img_bytes) {
+                return Some(SavedSignature::Image(Arc::new(img)));
+            }
         }
     }
-    let s = std::fs::read_to_string(signature_path()?).ok()?;
+    let txt_candidates = [
+        signature_path(),
+        visor_core::i18n::legacy_state_dir().map(|d| d.join("firma.txt")),
+    ];
+    let s = txt_candidates
+        .into_iter()
+        .flatten()
+        .find_map(|p| std::fs::read_to_string(p).ok())?;
     let strokes: Vec<Vec<(f32, f32)>> = s
         .lines()
         .map(|l| {
@@ -525,7 +614,7 @@ impl App {
             let p = if i == self.active_tab {
                 self.path.as_deref()
             } else {
-                slot.as_ref().map(|t| t.path.as_path())
+                slot.as_ref().map(|t| t.path())
             };
             if p.is_some_and(|existing| same_path(existing, path)) {
                 return Some(i);
@@ -543,9 +632,12 @@ impl App {
         self.annot_resize = None;
         self.markup_click = None;
         self.field_menu = None;
+        self.size_menu = None;
+        self.text_style_bar = None;
         self.measure_menu = None;
         self.measure_edit = None;
         self.settings_menu = None;
+        self.overflow_menu = None;
         self.color_picker = None;
         self.color_picker_layout = None;
         self.group_input = None;
@@ -582,7 +674,7 @@ impl App {
             self.search_open = false;
             self.watch_dirty_notified = false;
             if self.active_tab < self.tabs.len() {
-                self.tabs[self.active_tab] = Some(tab);
+                self.tabs[self.active_tab] = Some(TabSlot::Loaded(Box::new(tab)));
             }
         }
     }
@@ -593,29 +685,37 @@ impl App {
         }
         self.clear_transient_ui();
         self.park_active_tab();
-        if let Some(tab) = self.tabs[idx].take() {
-            self.viewer = Some(tab.viewer);
-            self.path = Some(tab.path.clone());
-            self.active_password = tab.password;
-            self.disk_stamp = tab.disk_stamp;
-            self.watch_dirty_notified = tab.watch_dirty_notified;
-            self.layers = tab.layers;
-            self.thumbs = tab.thumbs;
-            self.outlines = tab.outlines;
-            self.hover_link = None;
-            self.panel = tab.panel;
-            self.mpanel = tab.mpanel;
-            self.search_open = tab.search_open;
-            self.query = tab.query;
-            self.annot_sel = tab.annot_sel;
-            self.hover_annot = tab.hover_annot;
-            self.last_autosave = tab.last_autosave;
-            self.autosaved_edits = tab.autosaved_edits;
-            self.active_tab = idx;
-            self.error = None;
-            self.locked = None;
-            registro::documento(Some(&tab.path));
-            *self.status.lk() = None;
+        match self.tabs[idx].take() {
+            Some(TabSlot::Loaded(tab)) => {
+                self.viewer = Some(tab.viewer);
+                self.path = Some(tab.path.clone());
+                self.active_password = tab.password;
+                self.disk_stamp = tab.disk_stamp;
+                self.watch_dirty_notified = tab.watch_dirty_notified;
+                self.layers = tab.layers;
+                self.thumbs = tab.thumbs;
+                self.outlines = tab.outlines;
+                self.hover_link = None;
+                self.panel = tab.panel;
+                self.mpanel = tab.mpanel;
+                self.search_open = tab.search_open;
+                self.query = tab.query;
+                self.annot_sel = tab.annot_sel;
+                self.hover_annot = tab.hover_annot;
+                self.last_autosave = tab.last_autosave;
+                self.autosaved_edits = tab.autosaved_edits;
+                self.active_tab = idx;
+                self.error = None;
+                self.locked = None;
+                registro::documento(Some(&tab.path));
+                *self.status.lk() = None;
+            }
+            Some(TabSlot::Pending { path, .. }) => {
+                self.active_tab = idx;
+                self.open_into_slot(path, "", Some(idx));
+                return;
+            }
+            None => {}
         }
         self.update_title();
         self.redraw();
@@ -634,6 +734,19 @@ impl App {
         if idx >= self.tabs.len() {
             return true;
         }
+        // Closing an unloaded pending tab doesn't need to parse it first.
+        if idx != self.active_tab && matches!(self.tabs[idx], Some(TabSlot::Pending { .. })) {
+            if let Some(TabSlot::Pending { path, .. }) = self.tabs.remove(idx) {
+                self.closed_tabs.push(path);
+            }
+            if idx < self.active_tab {
+                self.active_tab -= 1;
+            }
+            self.save_session_state();
+            self.update_title();
+            self.redraw();
+            return true;
+        }
         if idx != self.active_tab {
             self.activate_tab(idx);
         }
@@ -643,6 +756,7 @@ impl App {
         self.clear_transient_ui();
         if let (Some(v), Some(p)) = (self.viewer.as_ref(), self.path.as_ref()) {
             self.session.record(p, v.current_page(), v.scroll_v().0, v.zoom());
+            self.closed_tabs.push(p.clone());
         }
         self.viewer = None;
         self.path = None;
@@ -670,27 +784,35 @@ impl App {
         } else {
             let next = idx.min(self.tabs.len() - 1);
             // Active slot was already removed, so load `next` directly.
-            if let Some(tab) = self.tabs[next].take() {
-                self.viewer = Some(tab.viewer);
-                self.path = Some(tab.path.clone());
-                self.active_password = tab.password;
-                self.disk_stamp = tab.disk_stamp;
-                self.watch_dirty_notified = tab.watch_dirty_notified;
-                self.layers = tab.layers;
-                self.thumbs = tab.thumbs;
-                self.outlines = tab.outlines;
-                self.hover_link = None;
-                self.panel = tab.panel;
-                self.mpanel = tab.mpanel;
-                self.search_open = tab.search_open;
-                self.query = tab.query;
-                self.annot_sel = tab.annot_sel;
-                self.hover_annot = tab.hover_annot;
-                self.last_autosave = tab.last_autosave;
-                self.autosaved_edits = tab.autosaved_edits;
-                self.active_tab = next;
-                registro::documento(Some(&tab.path));
-                *self.status.lk() = None;
+            match self.tabs[next].take() {
+                Some(TabSlot::Loaded(tab)) => {
+                    self.viewer = Some(tab.viewer);
+                    self.path = Some(tab.path.clone());
+                    self.active_password = tab.password;
+                    self.disk_stamp = tab.disk_stamp;
+                    self.watch_dirty_notified = tab.watch_dirty_notified;
+                    self.layers = tab.layers;
+                    self.thumbs = tab.thumbs;
+                    self.outlines = tab.outlines;
+                    self.hover_link = None;
+                    self.panel = tab.panel;
+                    self.mpanel = tab.mpanel;
+                    self.search_open = tab.search_open;
+                    self.query = tab.query;
+                    self.annot_sel = tab.annot_sel;
+                    self.hover_annot = tab.hover_annot;
+                    self.last_autosave = tab.last_autosave;
+                    self.autosaved_edits = tab.autosaved_edits;
+                    self.active_tab = next;
+                    registro::documento(Some(&tab.path));
+                    *self.status.lk() = None;
+                }
+                Some(TabSlot::Pending { path, .. }) => {
+                    self.active_tab = next;
+                    self.open_into_slot(path, "", Some(next));
+                    return true;
+                }
+                None => {}
             }
         }
         self.save_session_state();
@@ -705,7 +827,7 @@ impl App {
             let dirty = if i == self.active_tab {
                 self.viewer.as_ref().is_some_and(|v| v.is_dirty())
             } else {
-                self.tabs[i].as_ref().is_some_and(|t| t.viewer.is_dirty())
+                self.tabs[i].as_ref().is_some_and(|t| t.is_dirty())
             };
             if dirty {
                 if i != self.active_tab {
@@ -820,6 +942,10 @@ impl App {
             self.activate_tab(existing);
             return;
         }
+        self.open_into_slot(path, password, None);
+    }
+
+    fn open_into_slot(&mut self, path: PathBuf, password: &str, target_slot: Option<usize>) {
         let proxy = self.proxy.clone();
         let pending = self.wake_pending.clone();
         let notify = Box::new(move || {
@@ -836,28 +962,46 @@ impl App {
                 self.park_active_tab();
                 registro::documento(Some(&path));
                 v.set_backup_dir(registro::carpeta().map(|c| c.join("copias")));
-                if v.is_signed() {
-                    v.set_edit_confirm(Box::new(|| {
-                        rfd::MessageDialog::new()
+                if v.is_signed() && !firmas::trusted(&path) {
+                    let signed_path = path.clone();
+                    v.set_edit_confirm(Box::new(move || {
+                        if firmas::trusted(&signed_path) {
+                            return true;
+                        }
+                        let yes = rfd::MessageDialog::new()
                             .set_title(pick("Signed PDF", "PDF firmado", "Signiertes PDF", "PDF signé", "PDF assinado", "PDF firmato"))
                             .set_description(pick(
-                                "This PDF is digitally signed. If you change it (annotate, measure, fill in, organize pages...), the signature may no longer be valid.\n\nDo you want to edit it anyway?",
-                                "Este PDF está firmado digitalmente. Si lo cambias (anotar, medir, rellenar, organizar páginas...), la firma puede dejar de ser válida.\n\n¿Quieres editarlo igualmente?",
-                                "Dieses PDF ist digital signiert. Wenn Sie es ändern (kommentieren, messen, ausfüllen, Seiten organisieren...), kann die Signatur ungültig werden.\n\nTrotzdem bearbeiten?",
-                                "Ce PDF est signé numériquement. Si vous le modifiez (annoter, mesurer, remplir, organiser les pages...), la signature peut ne plus être valide.\n\nVoulez-vous le modifier quand même ?",
-                                "Este PDF está assinado digitalmente. Se você alterá-lo (anotar, medir, preencher, organizar páginas...), a assinatura pode deixar de ser válida.\n\nDeseja editá-lo mesmo assim?",
-                                "Questo PDF è firmato digitalmente. Se lo modifichi (annotare, misurare, compilare, organizzare le pagine...), la firma potrebbe non essere più valida.\n\nVuoi modificarlo comunque?",
+                                "This PDF is digitally signed. If you change it (annotate, measure, fill in, organize pages...), the signature may no longer be valid.\n\nDo you want to edit it anyway? You won't be asked again for this PDF.",
+                                "Este PDF está firmado digitalmente. Si lo cambias (anotar, medir, rellenar, organizar páginas...), la firma puede dejar de ser válida.\n\n¿Quieres editarlo igualmente? No se volverá a preguntar con este PDF.",
+                                "Dieses PDF ist digital signiert. Wenn Sie es ändern (kommentieren, messen, ausfüllen, Seiten organisieren...), kann die Signatur ungültig werden.\n\nTrotzdem bearbeiten? Bei diesem PDF wird nicht mehr gefragt.",
+                                "Ce PDF est signé numériquement. Si vous le modifiez (annoter, mesurer, remplir, organiser les pages...), la signature peut ne plus être valide.\n\nVoulez-vous le modifier quand même ? La question ne sera plus posée pour ce PDF.",
+                                "Este PDF está assinado digitalmente. Se você alterá-lo (anotar, medir, preencher, organizar páginas...), a assinatura pode deixar de ser válida.\n\nDeseja editá-lo mesmo assim? Não será perguntado de novo para este PDF.",
+                                "Questo PDF è firmato digitalmente. Se lo modifichi (annotare, misurare, compilare, organizzare le pagine...), la firma potrebbe non essere più valida.\n\nVuoi modificarlo comunque? Non verrà più chiesto per questo PDF.",
                             ))
                             .set_buttons(rfd::MessageButtons::YesNo)
                             .show()
-                            == rfd::MessageDialogResult::Yes
+                            == rfd::MessageDialogResult::Yes;
+                        if yes {
+                            firmas::trust(&signed_path);
+                        }
+                        yes
                     }));
                     *self.status.lk() = Some(pick("Note: this PDF is digitally signed; editing it may invalidate the signature", "Ojo: este PDF está firmado digitalmente; editarlo puede invalidar la firma", "Hinweis: Dieses PDF ist digital signiert; Bearbeiten kann die Signatur ungültig machen", "Attention : ce PDF est signé numériquement ; le modifier peut invalider la signature", "Atenção: este PDF está assinado digitalmente; editá-lo pode invalidar a assinatura", "Attenzione: questo PDF è firmato digitalmente; modificarlo può invalidare la firma").into());
                 } else {
                     *self.status.lk() = None;
                 }
-                self.tabs.push(None);
-                self.active_tab = self.tabs.len() - 1;
+                if let Some(slot_idx) = target_slot {
+                    if slot_idx < self.tabs.len() {
+                        self.tabs[slot_idx] = None;
+                        self.active_tab = slot_idx;
+                    } else {
+                        self.tabs.push(None);
+                        self.active_tab = self.tabs.len() - 1;
+                    }
+                } else {
+                    self.tabs.push(None);
+                    self.active_tab = self.tabs.len() - 1;
+                }
                 self.autosaved_edits = 0;
                 self.last_autosave = std::time::Instant::now();
                 self.path = Some(path.clone());
@@ -875,8 +1019,8 @@ impl App {
                 self.query.clear();
                 self.annot_sel = None;
                 self.hover_annot = None;
-                // Documents with layers (CAD drawings) open with the layer panel visible.
-                self.panel.open = !self.layers.is_empty();
+                // Only auto-open the Layers sidebar when explicitly enabled in Settings.
+                self.panel.open = self.auto_layers && !self.layers.is_empty();
                 self.measure_edit = None;
                 v.set_page_theme(self.page_theme);
                 if self.page_layout != PageLayout::Single {
@@ -897,6 +1041,15 @@ impl App {
                 self.offer_recovery(&path);
             }
             Err(visor_core::motor::Error::Password) => {
+                if let Some(slot_idx) = target_slot {
+                    if slot_idx < self.tabs.len() && self.tabs[slot_idx].is_none() {
+                        let title = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.tabs[slot_idx] = Some(TabSlot::Pending { path: path.clone(), title });
+                    }
+                }
                 self.error = Some(if password.is_empty() {
                     pick("Protected PDF: type the password and press Enter (Esc cancels)", "PDF protegido: escribe la contraseña y pulsa Intro (Esc cancela)", "Geschütztes PDF: Passwort eingeben und Enter drücken (Esc bricht ab)", "PDF protégé : saisissez le mot de passe et appuyez sur Entrée (Échap annule)", "PDF protegido: digite a senha e pressione Enter (Esc cancela)", "PDF protetto: digita la password e premi Invio (Esc annulla)").into()
                 } else {
@@ -905,6 +1058,16 @@ impl App {
                 self.locked = Some(path);
             }
             Err(e) => {
+                if let Some(slot_idx) = target_slot {
+                    if slot_idx < self.tabs.len() && self.tabs[slot_idx].is_none() {
+                        self.tabs.remove(slot_idx);
+                        if !self.tabs.is_empty() {
+                            self.active_tab = slot_idx.min(self.tabs.len() - 1);
+                        } else {
+                            self.active_tab = 0;
+                        }
+                    }
+                }
                 let what = tr!("open {}", "abrir {}", "Öffnen von {}", "Ouverture de {}", "abrir {}", "aprire {}", path.display());
                 self.error = Some(failed(&what, e));
             }
@@ -1017,16 +1180,106 @@ impl App {
         }
     }
 
-    /// Ratón en coordenadas de la zona del documento.
+    fn split_mode(&self) -> SplitMode {
+        self.viewer.as_ref().map(|v| v.split_mode()).unwrap_or(SplitMode::Off)
+    }
+
+    /// Returns `(pane0, divider, pane1)` relative to `(0..z.vw, 0..z.vh)` when Split View is active.
+    fn split_rects(&self) -> Option<(PaneRect, PaneRect, PaneRect)> {
+        let mode = self.split_mode();
+        if mode == SplitMode::Off {
+            return None;
+        }
+        let z = self.zones();
+        let div = (5.0 * self.scale()).round().max(4.0) as u32;
+        match mode {
+            SplitMode::Off => None,
+            SplitMode::Vertical => {
+                if z.vw <= div + 20 {
+                    return None;
+                }
+                let avail = z.vw - div;
+                let min_p = 120u32.min(avail / 2);
+                let w0 = ((avail as f32 * self.split_ratio).round() as u32).clamp(min_p, avail - min_p);
+                let w1 = avail - w0;
+                Some((
+                    PaneRect { x: 0, y: 0, w: w0, h: z.vh },
+                    PaneRect { x: w0, y: 0, w: div, h: z.vh },
+                    PaneRect { x: w0 + div, y: 0, w: w1, h: z.vh },
+                ))
+            }
+            SplitMode::Horizontal => {
+                if z.vh <= div + 20 {
+                    return None;
+                }
+                let avail = z.vh - div;
+                let min_p = 100u32.min(avail / 2);
+                let h0 = ((avail as f32 * self.split_ratio).round() as u32).clamp(min_p, avail - min_p);
+                let h1 = avail - h0;
+                Some((
+                    PaneRect { x: 0, y: 0, w: z.vw, h: h0 },
+                    PaneRect { x: 0, y: h0, w: z.vw, h: div },
+                    PaneRect { x: 0, y: h0 + div, w: z.vw, h: h1 },
+                ))
+            }
+        }
+    }
+
+    fn active_pane_rect(&self) -> PaneRect {
+        let z = self.zones();
+        if let Some((r0, _, r1)) = self.split_rects() {
+            let active = self.viewer.as_ref().map(|v| v.active_pane()).unwrap_or(0);
+            if active == 0 { r0 } else { r1 }
+        } else {
+            PaneRect { x: 0, y: 0, w: z.vw, h: z.vh }
+        }
+    }
+
+    /// Returns `(pane_idx, pane_local_x, pane_local_y)` under window coordinates `(mx, my)`.
+    fn pane_at(&self, mx: f64, my: f64) -> Option<(usize, f64, f64)> {
+        let z = self.zones();
+        let vx = mx - z.left as f64;
+        let vy = my - z.top as f64;
+        if vx < 0.0 || vy < 0.0 || vx >= z.vw as f64 || vy >= z.vh as f64 {
+            return None;
+        }
+        if let Some((r0, _, r1)) = self.split_rects() {
+            if r0.contains(vx, vy) {
+                Some((0, vx - r0.x as f64, vy - r0.y as f64))
+            } else if r1.contains(vx, vy) {
+                Some((1, vx - r1.x as f64, vy - r1.y as f64))
+            } else {
+                None
+            }
+        } else {
+            Some((0, vx, vy))
+        }
+    }
+
+    fn over_split_divider(&self, mx: f64, my: f64) -> bool {
+        let Some((_, dv, _)) = self.split_rects() else { return false };
+        let z = self.zones();
+        let vx = mx - z.left as f64;
+        let vy = my - z.top as f64;
+        let pad = 3.0 * self.scale() as f64;
+        vx >= dv.x as f64 - pad
+            && vx < (dv.x + dv.w) as f64 + pad
+            && vy >= dv.y as f64 - pad
+            && vy < (dv.y + dv.h) as f64 + pad
+    }
+
+    /// Ratón en coordenadas del panel activo del documento.
     fn local(&self) -> (f64, f64) {
         let z = self.zones();
-        (self.mouse.x - z.left as f64, self.mouse.y - z.top as f64)
+        let pr = self.active_pane_rect();
+        (self.mouse.x - (z.left + pr.x) as f64, self.mouse.y - (z.top + pr.y) as f64)
     }
 
     fn in_view(&self) -> bool {
         let z = self.zones();
-        let (x, y) = self.local();
-        x >= 0.0 && y >= 0.0 && x < z.vw as f64 && y < z.vh as f64
+        let vx = self.mouse.x - z.left as f64;
+        let vy = self.mouse.y - z.top as f64;
+        vx >= 0.0 && vy >= 0.0 && vx < z.vw as f64 && vy < z.vh as f64
     }
 
     /// Borde izquierdo del panel de capas.
@@ -1060,14 +1313,21 @@ impl App {
                 if let Some(p) = &self.path {
                     open_paths.push(p.clone());
                 }
-            } else if let Some(tab) = slot {
-                self.session.record(
-                    &tab.path,
-                    tab.viewer.current_page(),
-                    tab.viewer.scroll_v().0,
-                    tab.viewer.zoom(),
-                );
-                open_paths.push(tab.path.clone());
+            } else if let Some(slot) = slot {
+                match slot {
+                    TabSlot::Loaded(tab) => {
+                        self.session.record(
+                            &tab.path,
+                            tab.viewer.current_page(),
+                            tab.viewer.scroll_v().0,
+                            tab.viewer.zoom(),
+                        );
+                        open_paths.push(tab.path.clone());
+                    }
+                    TabSlot::Pending { path, .. } => {
+                        open_paths.push(path.clone());
+                    }
+                }
             }
         }
         self.session.open_tabs = open_paths;
@@ -1126,6 +1386,62 @@ impl App {
         self.redraw();
     }
 
+    fn cycle_split_mode(&mut self) {
+        if self.viewer.is_none() {
+            return;
+        }
+        self.commit_pending_edits();
+        let Some(v) = self.viewer.as_mut() else { return };
+        let next = v.split_mode().cycle();
+        v.set_split_mode(next);
+        self.split_drag = false;
+        let label = match next {
+            SplitMode::Off => pick(
+                "Split view: Off",
+                "Vista dividida: Desactivada",
+                "Geteilte Ansicht: Aus",
+                "Vue partagée : Désactivée",
+                "Vista dividida: Desativada",
+                "Vista divisa: Disattivata",
+            ),
+            SplitMode::Vertical => pick(
+                "Split view: Side-by-side · Drag divider to resize · Shift+Click link opens in other pane",
+                "Vista dividida: Lado a lado · Arrastra el divisor · Mayús+Clic en enlace abre en el otro panel",
+                "Geteilte Ansicht: Nebeneinander · Trenner ziehen · Umschalt+Klick öffnet Link im anderen Bereich",
+                "Vue partagée : Côte à côte · Glissez le séparateur · Maj+Clic ouvre un lien dans l'autre volet",
+                "Vista dividida: Lado a lado · Arraste a divisória · Shift+Clique abre link no outro painel",
+                "Vista divisa: Affiancata · Trascina il divisore · Maiusc+Clic apre link nell'altro pannello",
+            ),
+            SplitMode::Horizontal => pick(
+                "Split view: Top / Bottom · Drag divider to resize · Ctrl+\\ to close",
+                "Vista dividida: Arriba / Abajo · Arrastra el divisor · Ctrl+\\ para cerrar",
+                "Geteilte Ansicht: Oben / Unten · Trenner ziehen · Strg+\\ zum Schließen",
+                "Vue partagée : Haut / Bas · Glissez le séparateur · Ctrl+\\ pour fermer",
+                "Vista dividida: Cima / Baixo · Arraste a divisória · Ctrl+\\ para fechar",
+                "Vista divisa: Sopra / Sotto · Trascina il divisore · Ctrl+\\ per chiudere",
+            ),
+        };
+        *self.status.lk() = Some(label.into());
+        self.update_title();
+        self.redraw();
+    }
+
+    /// Opens an internal PDF link destination in the opposite split pane (enabling Side-by-side Split View if needed).
+    fn open_target_in_other_pane(&mut self, target: NavTarget) {
+        let NavTarget::Page { page, y_pt } = target else {
+            self.follow_nav_target(target);
+            return;
+        };
+        let Some(v) = self.viewer.as_mut() else { return };
+        if v.split_mode() == SplitMode::Off {
+            v.set_split_mode(SplitMode::Vertical);
+        }
+        let other = 1 - v.active_pane();
+        v.with_pane(other, |v| v.jump_to_dest(page, y_pt));
+        self.update_title();
+        self.redraw();
+    }
+
     fn cycle_page_layout(&mut self) {
         let next = self.page_layout.next();
         self.page_layout = next;
@@ -1133,8 +1449,10 @@ impl App {
         if let Some(v) = &mut self.viewer {
             v.set_page_layout(next);
         }
-        for tab in self.tabs.iter_mut().flatten() {
-            tab.viewer.set_page_layout(next);
+        for slot in self.tabs.iter_mut().flatten() {
+            if let TabSlot::Loaded(tab) = slot {
+                tab.viewer.set_page_layout(next);
+            }
         }
         let label = match next {
             PageLayout::Single => visor_core::i18n::pick("Layout: Single page", "Vista: Página única", "Layout: Einzelseite", "Affichage : Page unique", "Layout: Página única", "Layout: Pagina singola"),
@@ -1153,8 +1471,10 @@ impl App {
         if let Some(v) = &mut self.viewer {
             v.set_page_theme(next);
         }
-        for tab in self.tabs.iter_mut().flatten() {
-            tab.viewer.set_page_theme(next);
+        for slot in self.tabs.iter_mut().flatten() {
+            if let TabSlot::Loaded(tab) = slot {
+                tab.viewer.set_page_theme(next);
+            }
         }
         let label = match next {
             PageTheme::Normal => visor_core::i18n::pick("Reading theme: Normal", "Modo lectura: Normal", "Lesemodus: Normal", "Mode lecture : Normal", "Modo leitura: Normal", "Modalità lettura: Normale"),
@@ -1329,6 +1649,7 @@ impl App {
             return;
         }
         self.measure_menu = None;
+        self.overflow_menu = None;
         let Some(w) = &self.window else { return };
         let sz = w.inner_size();
         let scale = self.scale();
@@ -1336,10 +1657,30 @@ impl App {
         let anchor = (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64);
         let cur = visor_core::i18n::current();
         let lang_lbl = visor_core::i18n::pick("Language", "Idioma", "Sprache", "Langue", "Idioma", "Lingua");
-        let items: Vec<String> = visor_core::i18n::Lang::ALL
+        let mut items: Vec<String> = visor_core::i18n::Lang::ALL
             .iter()
             .map(|l| format!("{lang_lbl}: {}", l.native_name()))
             .collect();
+        let auto_layers_lbl = if self.auto_layers {
+            pick(
+                "Auto-open Layers: On",
+                "Abrir Capas al inicio: Sí",
+                "Ebenen automatisch öffnen: Ein",
+                "Ouvrir Calques auto : Oui",
+                "Abrir Camadas auto: Sim",
+                "Apri Livelli auto: Sì",
+            )
+        } else {
+            pick(
+                "Auto-open Layers: Off",
+                "Abrir Capas al inicio: No",
+                "Ebenen automatisch öffnen: Aus",
+                "Ouvrir Calques auto : Non",
+                "Abrir Camadas auto: Não",
+                "Apri Livelli auto: No",
+            )
+        };
+        items.push(auto_layers_lbl.to_string());
         let sel = visor_core::i18n::Lang::ALL.iter().position(|&l| l == cur);
         if let Some(text) = self.ui_text.as_ref() {
             self.settings_menu = Some(Menu::layout(text, items, anchor, (sz.width as i32, sz.height as i32), sel, scale));
@@ -1352,6 +1693,68 @@ impl App {
             visor_core::i18n::set(lang);
             *self.status.lk() = None;
             self.update_title();
+        } else if i == visor_core::i18n::Lang::ALL.len() {
+            self.auto_layers = !self.auto_layers;
+            visor_core::i18n::save_setting(
+                "auto_layers",
+                if self.auto_layers { "true" } else { "false" },
+            );
+        }
+    }
+
+    /// Opens or closes the responsive toolbar overflow (`»`) menu.
+    fn open_overflow_menu(&mut self) {
+        if self.overflow_menu.take().is_some() {
+            return;
+        }
+        self.settings_menu = None;
+        self.measure_menu = None;
+        let Some(w) = &self.window else { return };
+        let sz = w.inner_size();
+        let scale = self.scale();
+        let Some(tb) = self.toolbar.as_ref() else { return };
+        let Some(r) = tb.rect_of(Tool::Overflow) else { return };
+        let tools: Vec<Tool> = tb
+            .overflow()
+            .iter()
+            .filter_map(|&(t, on)| on.then_some(t))
+            .collect();
+        if tools.is_empty() {
+            return;
+        }
+        let placing = self.place.map(|p| match p {
+            Place::Text => Tool::AddText,
+            Place::EditText => Tool::EditText,
+            Place::Sign => Tool::Sign,
+            Place::Image => Tool::Image,
+            Place::Highlight => Tool::Highlight,
+            Place::Underline => Tool::Underline,
+            Place::StrikeOut => Tool::StrikeOut,
+            Place::Note => Tool::Note,
+            Place::Pen => Tool::Pen,
+            Place::Shape(Shape::Rect) => Tool::Rect,
+            Place::Shape(Shape::Ellipse) => Tool::Ellipse,
+            Place::Shape(_) => Tool::Arrow,
+            Place::Cover => Tool::Cover,
+            Place::Measure | Place::Path(_) | Place::Count | Place::Calibrate => Tool::Measure,
+        });
+        let sel = tools.iter().position(|&t| match t {
+            Tool::Thumbs => self.thumbs.open,
+            Tool::Outlines => self.outlines.open,
+            Tool::Spread => self.page_layout != PageLayout::Single,
+            Tool::PageTheme => self.page_theme != PageTheme::Normal,
+            Tool::Layers => self.panel.open && !self.mpanel.open,
+            Tool::MeasureList => self.mpanel.open,
+            Tool::Search => self.search_open,
+            _ => placing == Some(t),
+        });
+        let items: Vec<String> = tools.iter().map(|t| t.label().to_string()).collect();
+        let anchor = (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64);
+        if let Some(text) = self.ui_text.as_ref() {
+            self.overflow_menu = Some((
+                tools,
+                Menu::layout(text, items, anchor, (sz.width as i32, sz.height as i32), sel, scale),
+            ));
         }
     }
 
@@ -1361,13 +1764,20 @@ impl App {
             return;
         }
         let z = self.zones();
+        let pr = self.active_pane_rect();
         let scale = self.scale();
-        let Some(r) = self.toolbar.as_ref().and_then(|tb| tb.rect_of(Tool::Measure)) else { return };
-        let (l, t) = (z.left as f64, z.top as f64);
+        let Some(r) = self
+            .toolbar
+            .as_ref()
+            .and_then(|tb| tb.rect_of(Tool::Measure).or_else(|| tb.rect_of(Tool::Overflow)))
+        else {
+            return;
+        };
+        let (l, t) = ((z.left + pr.x) as f64, (z.top + pr.y) as f64);
         let anchor = (r.0 as f64 - l, r.1 as f64 - t, r.2 as f64 - l, r.3 as f64 - t);
         let (items, sel) = self.measure_menu_items();
         if let Some(text) = self.ui_text.as_ref() {
-            self.measure_menu = Some(Menu::layout(text, items, anchor, (z.vw as i32, z.vh as i32), sel, scale));
+            self.measure_menu = Some(Menu::layout(text, items, anchor, (pr.w as i32, pr.h as i32), sel, scale));
         }
     }
 
@@ -1551,6 +1961,8 @@ impl App {
     fn commit_text_input(&mut self) {
         let Some((page, at, _, text)) = self.text_input.take() else { return };
         let text = text.text().to_string();
+        let touched = std::mem::take(&mut self.size_touched);
+        let restyle = self.free_edit_style.take().filter(|_| touched);
         let target = std::mem::replace(&mut self.text_target, TextTarget::Free);
         if text.trim().is_empty() && !matches!(target, TextTarget::Comment(_)) {
             return;
@@ -1579,7 +1991,7 @@ impl App {
                 return;
             }
             let r = match target {
-                TextTarget::Free => v.add_text(page, at, &text, 12.0).map(|_| pick("Text added", "Texto añadido", "Text hinzugefügt", "Texte ajouté", "Texto adicionado", "Testo aggiunto")),
+                TextTarget::Free => v.add_text_styled(page, at, &text, self.write_size.unwrap_or(12.0), self.write_bold).map(|_| pick("Text added", "Texto añadido", "Text hinzugefügt", "Texte ajouté", "Texto adicionado", "Testo aggiunto")),
                 TextTarget::Note => v.add_note(page, at, &text).map(|_| pick("Note added", "Nota añadida", "Notiz hinzugefügt", "Note ajoutée", "Nota adicionada", "Nota aggiunta")),
                 TextTarget::Comment(id) => {
                     let is_free = self.annot_sel.as_ref().is_some_and(|(_, a)| a.id == id && a.subtype == "FreeText");
@@ -1589,7 +2001,7 @@ impl App {
                             visor_core::i18n::pick("Deleted", "Borrado", "Gelöscht", "Supprimé", "Excluído", "Eliminato")
                         })
                     } else {
-                        let res = v.set_annot_contents(page, id, &text);
+                        let res = v.set_annot_contents_styled(page, id, &text, restyle);
                         if res.is_ok() {
                             // Refresh selected annotation cache so bounds and text stay in sync.
                             if let Some(updated) = v.annotations(page).iter().find(|a| a.id == id).cloned() {
@@ -1658,6 +2070,11 @@ impl App {
                     return;
                 }
                 v.add_cover_color(page, pp[0], pp[pp.len() - 1], cover_rgb)
+            }
+            Place::Highlight if pp.len() >= 2 => {
+                let hl_rgb = self.annot_style.highlight_rgb();
+                let hl_w = self.annot_style.highlight_width_pt;
+                v.add_pen_stroke(page, &pp, hl_w, hl_rgb, true)
             }
             Place::Pen if pp.len() >= 2 => v.add_drawing_styled(page, &pp, draw_rgb, draw_w),
             Place::Shape(kind) if pts.len() >= 2 => {
@@ -1736,6 +2153,8 @@ impl App {
         let pos = if a.subtype == "FreeText" { (b.0, b.1) } else { (b.0, b.3 + 12.0 * self.scale() as f64) };
         self.text_input = Some((page, at, pos, TextEdit::new(a.contents.clone())));
         self.text_target = TextTarget::Comment(a.id);
+        self.free_edit_style = if a.subtype == "FreeText" { v.free_text_style(a.id) } else { None };
+        self.size_touched = false;
     }
 
     /// Places the saved signature (drawn strokes or imported PNG/JPEG image)
@@ -1910,16 +2329,32 @@ impl App {
         }
     }
 
+    /// Aplica lo que se está escribiendo (texto, campo o texto del PDF) antes
+    /// de guardar o cerrar, para no perderlo.
+    fn commit_pending_edits(&mut self) {
+        if self.text_input.is_some() {
+            self.commit_text_input();
+        }
+        if self.field_edit.is_some() {
+            self.commit_field();
+        }
+        if self.editing.is_some() {
+            self.commit_inline_edit();
+        }
+    }
+
     /// Guarda lo escrito en el campo que se está editando.
     fn commit_field(&mut self) {
         let Some((fi, _, text)) = self.field_edit.take() else { return };
+        let touched = std::mem::take(&mut self.size_touched);
         let text = text.text().to_string();
+        let (size, bold) = (self.write_size, self.write_bold);
         let Some(v) = self.viewer.as_mut() else { return };
         let Some(f) = v.form_fields().get(fi).cloned() else { return };
-        if f.value == text {
+        if f.value == text && !touched {
             return;
         }
-        if let Err(e) = v.fill_fields(&[(f.id, visor_core::motor::forms::Value::Text(text))]) {
+        if let Err(e) = v.fill_fields_styled(&[(f.id, visor_core::motor::forms::Value::Text(text))], size, bold) {
             *self.status.lk() = Some(failed(pick("fill in the field", "rellenar el campo", "Ausfüllen", "Remplissage", "preencher o campo", "compilare il campo"), e));
         }
     }
@@ -1968,11 +2403,11 @@ impl App {
             }
             FieldKind::Choice { options, .. } => {
                 if let (Some(b), Some(t)) = (v.widget_box(fi, wi), self.ui_text.as_ref()) {
-                    let z = self.zones();
+                    let pr = self.active_pane_rect();
                     let items: Vec<String> = options.iter().map(|(_, d)| d.clone()).collect();
                     let sel = options.iter().position(|(val, _)| *val == f.value);
                     let scale = self.scale();
-                    self.field_menu = Some((fi, Menu::layout(t, items, b, (z.vw as i32, z.vh as i32), sel, scale)));
+                    self.field_menu = Some((fi, Menu::layout(t, items, b, (pr.w as i32, pr.h as i32), sel, scale)));
                 }
                 Ok(())
             }
@@ -2085,6 +2520,29 @@ impl App {
         self.redraw();
     }
 
+    /// Rotates the currently visible page by `deg` degrees (90 = CW, -90 = CCW).
+    fn rotate_current_page(&mut self, deg: i32) {
+        let Some(v) = self.viewer.as_mut() else { return };
+        let cur = v.current_page();
+        let msg = match v.rotate_pages(&[cur], deg) {
+            Ok(()) => {
+                let dir = if deg > 0 {
+                    pick("90° CW", "90° derecha", "90° im Uhrzeigersinn", "90° horaire", "90° horário", "90° orario")
+                } else {
+                    pick("90° CCW", "90° izquierda", "90° gegen Uhrzeigersinn", "90° antihoraire", "90° anti-horário", "90° antiorario")
+                };
+                format!(
+                    "{} {dir}. {}, {}",
+                    pick("Page rotated", "Página girada", "Seite gedreht", "Page pivotée", "Página girada", "Pagina ruotata"),
+                    undo_hint(),
+                    save_hint(),
+                )
+            }
+            Err(e) => failed(pick("rotate", "girar", "Drehen", "Rotation", "girar", "ruotare"), e),
+        };
+        *self.status.lk() = Some(msg);
+    }
+
     /// Acción de un botón de la barra de herramientas.
     fn tool(&mut self, t: Tool) {
         match t {
@@ -2095,6 +2553,9 @@ impl App {
                 self.thumbs.open = !self.thumbs.open;
             }
             Tool::Outlines => self.toggle_outlines(),
+            Tool::RotateCcw => self.rotate_current_page(-90),
+            Tool::RotateCw => self.rotate_current_page(90),
+            Tool::SplitView => self.cycle_split_mode(),
             Tool::Spread => self.cycle_page_layout(),
             Tool::PageTheme => self.cycle_page_theme(),
             Tool::Print => self.print_current(),
@@ -2146,6 +2607,7 @@ impl App {
             }
             Tool::Layers => self.toggle_panel(),
             Tool::Settings => self.open_settings_menu(),
+            Tool::Overflow => self.open_overflow_menu(),
             Tool::MeasureList => self.toggle_measures(),
             Tool::AddText => {
                 self.annot_sel = None;
@@ -2182,6 +2644,39 @@ impl App {
                     self.pick_image_to_place();
                 }
             }
+            Tool::Highlight => self.toggle_place(
+                Place::Highlight,
+                pick(
+                    "Highlight: drag over text, or draw freehand on scanned PDFs (Shift: straight · Esc to finish)",
+                    "Resaltar: arrastra sobre texto o a mano alzada en PDFs escaneados (Mayús: recto · Esc para terminar)",
+                    "Hervorheben: über Text ziehen oder frei auf Scans zeichnen (Umschalt: gerade · Esc zum Beenden)",
+                    "Surligner : glisser sur le texte ou à main levée sur les scans (Maj : droit · Échap pour terminer)",
+                    "Destacar: arraste sobre texto ou à mão livre em PDFs digitalizados (Shift: reto · Esc para concluir)",
+                    "Evidenzia: trascina sul testo o a mano libera su PDF scansionati (Maiusc: dritto · Esc per terminare)",
+                ),
+            ),
+            Tool::Underline => self.toggle_place(
+                Place::Underline,
+                pick(
+                    "Underline: drag over text · Esc to finish",
+                    "Subrayar: arrastra sobre el texto · Esc para terminar",
+                    "Unterstreichen: über Text ziehen · Esc zum Beenden",
+                    "Souligner : glissez sur le texte · Échap pour terminer",
+                    "Sublinhar: arraste sobre o texto · Esc para concluir",
+                    "Sottolinea: trascina sul testo · Esc per terminare",
+                ),
+            ),
+            Tool::StrikeOut => self.toggle_place(
+                Place::StrikeOut,
+                pick(
+                    "Strikethrough: drag over text · Esc to finish",
+                    "Tachar: arrastra sobre el texto · Esc para terminar",
+                    "Durchstreichen: über Text ziehen · Esc zum Beenden",
+                    "Barrer : glissez sur le texte · Échap pour terminer",
+                    "Riscar: arraste sobre o texto · Esc para concluir",
+                    "Barrato: trascina sul testo · Esc per terminare",
+                ),
+            ),
             Tool::Note => self.toggle_place(Place::Note, pick("Click where you want to leave the note (Esc cancels)", "Haz clic donde quieras dejar la nota (Esc cancela)", "Klicken Sie, wo die Notiz hin soll (Esc bricht ab)", "Cliquez où vous voulez placer la note (Échap annule)", "Clique onde quer deixar a nota (Esc cancela)", "Fai clic dove vuoi lasciare la nota (Esc annulla)")),
             Tool::Pen => self.toggle_place(Place::Pen, pick("Draw by dragging over the page · Esc to finish", "Dibuja arrastrando sobre la página · Esc para terminar", "Zum Zeichnen über die Seite ziehen · Esc zum Beenden", "Dessinez en glissant sur la page · Échap pour terminer", "Desenhe arrastando sobre a página · Esc para concluir", "Disegna trascinando sulla pagina · Esc per terminare")),
             Tool::Rect => self.toggle_place(Place::Shape(Shape::Rect), pick("Drag to draw a rectangle · Esc to finish", "Arrastra para dibujar un rectángulo · Esc para terminar", "Ziehen, um ein Rechteck zu zeichnen · Esc zum Beenden", "Glissez pour dessiner un rectangle · Échap pour terminer", "Arraste para desenhar um retângulo · Esc para concluir", "Trascina per disegnare un rettangolo · Esc per terminare")),
@@ -2241,9 +2736,9 @@ impl App {
     }
 
     fn zoom_center(&mut self, factor: f64) {
-        let z = self.zones();
+        let pr = self.active_pane_rect();
         if let Some(v) = &mut self.viewer {
-            v.zoom_at(factor, z.vw as f64 / 2.0, z.vh as f64 / 2.0);
+            v.zoom_at(factor, pr.w as f64 / 2.0, pr.h as f64 / 2.0);
         }
     }
 
@@ -2367,25 +2862,70 @@ impl App {
             }
         }
         // Desplegable «Medir ▾» abierto: Esc lo cierra.
-        if (self.measure_menu.is_some() || self.measure_edit.is_some() || self.settings_menu.is_some()) && key.as_ref() == Key::Named(NamedKey::Escape) {
+        if (self.measure_menu.is_some()
+            || self.measure_edit.is_some()
+            || self.settings_menu.is_some()
+            || self.overflow_menu.is_some())
+            && key.as_ref() == Key::Named(NamedKey::Escape)
+        {
             self.measure_menu = None;
             self.measure_edit = None;
             self.settings_menu = None;
+            self.overflow_menu = None;
             self.redraw();
             return;
         }
         // Escribiendo texto libre en la página.
         if let Some((page, at, sp, mut text)) = self.text_input.take() {
+            let styled_text = matches!(self.text_target, TextTarget::Free)
+                || (matches!(self.text_target, TextTarget::Comment(_)) && self.free_edit_style.is_some());
+            // Typography shortcuts while typing: Ctrl+B (Bold), Ctrl++ / Ctrl+- (font size).
+            if ctrl && styled_text {
+                match key.as_ref() {
+                    Key::Character("b" | "B") => {
+                        self.text_input = Some((page, at, sp, text));
+                        self.toggle_active_bold();
+                        self.redraw();
+                        return;
+                    }
+                    Key::Character("+" | "=") => {
+                        self.text_input = Some((page, at, sp, text));
+                        self.step_active_font_size(true);
+                        self.redraw();
+                        return;
+                    }
+                    Key::Character("-") => {
+                        self.text_input = Some((page, at, sp, text));
+                        self.step_active_font_size(false);
+                        self.redraw();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            // Atajos con Ctrl que no son de edición (Ctrl+S, Ctrl+P...): que
+            // sigan funcionando mientras se escribe.
+            if ctrl && !ctrl_edit_key(&key.as_ref()) {
+                self.text_input = Some((page, at, sp, text));
+            } else {
             match key.as_ref() {
                 Key::Named(NamedKey::Enter) if self.mods.shift_key() => {
                     text.insert("\n");
                     self.text_input = Some((page, at, sp, text));
                 }
                 Key::Named(NamedKey::Enter) => {
+                    self.size_menu = None;
                     self.text_input = Some((page, at, sp, text));
                     self.commit_text_input();
                 }
-                Key::Named(NamedKey::Escape) => {}
+                Key::Named(NamedKey::Escape) => {
+                    if self.size_menu.take().is_some() {
+                        self.text_input = Some((page, at, sp, text));
+                    } else {
+                        self.free_edit_style = None;
+                        self.size_touched = false;
+                    }
+                }
                 k => {
                     edit_key(&mut text, k, ctrl, self.mods.shift_key(), true);
                     self.text_input = Some((page, at, sp, text));
@@ -2393,6 +2933,7 @@ impl App {
             }
             self.redraw();
             return;
+            }
         }
         // Midiendo un área: Intro cierra, Retroceso quita la última esquina,
         // Esc la descarta (un segundo Esc suelta la herramienta).
@@ -2483,6 +3024,29 @@ impl App {
         }
         // Escribiendo en un campo del formulario.
         if let Some((fi, wi, mut text)) = self.field_edit.take() {
+            if ctrl {
+                match key.as_ref() {
+                    Key::Character("b" | "B") => {
+                        self.field_edit = Some((fi, wi, text));
+                        self.toggle_active_bold();
+                        self.redraw();
+                        return;
+                    }
+                    Key::Character("+" | "=") => {
+                        self.field_edit = Some((fi, wi, text));
+                        self.step_active_font_size(true);
+                        self.redraw();
+                        return;
+                    }
+                    Key::Character("-") => {
+                        self.field_edit = Some((fi, wi, text));
+                        self.step_active_font_size(false);
+                        self.redraw();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if ctrl && !ctrl_edit_key(&key.as_ref()) {
                 self.field_edit = Some((fi, wi, text));
             } else {
@@ -2494,21 +3058,28 @@ impl App {
                             text.insert("\n");
                             self.field_edit = Some((fi, wi, text));
                         } else {
+                            self.size_menu = None;
                             self.field_edit = Some((fi, wi, text));
                             self.commit_field();
                             self.field_edit = self.next_text_field(fi);
                         }
                     }
                     Key::Named(NamedKey::Enter) => {
+                        self.size_menu = None;
                         self.field_edit = Some((fi, wi, text));
                         self.commit_field();
                     }
                     Key::Named(NamedKey::Tab) => {
+                        self.size_menu = None;
                         self.field_edit = Some((fi, wi, text));
                         self.commit_field();
                         self.field_edit = self.next_text_field(fi);
                     }
-                    Key::Named(NamedKey::Escape) => {}
+                    Key::Named(NamedKey::Escape) => {
+                        if self.size_menu.take().is_some() {
+                            self.field_edit = Some((fi, wi, text));
+                        }
+                    }
                     k => {
                         let multi = self.field_multiline(fi);
                         edit_key(&mut text, k, ctrl, self.mods.shift_key(), multi);
@@ -2612,6 +3183,14 @@ impl App {
                 self.cycle_page_theme();
             }
             Key::Character(c) if ctrl => match c {
+                "t" | "T" if self.mods.shift_key() => {
+                    while let Some(p) = self.closed_tabs.pop() {
+                        if p.is_file() {
+                            self.open(p);
+                            break;
+                        }
+                    }
+                }
                 "o" | "O" | "t" | "T" => self.open_files_dialog(),
                 "p" | "P" => self.print_current(),
                 "b" | "B" => self.toggle_outlines(),
@@ -2620,6 +3199,9 @@ impl App {
                     self.goto.clear();
                 }
                 "r" | "R" => self.reload_current(false),
+                "[" => self.rotate_current_page(-90),
+                "]" => self.rotate_current_page(90),
+                "\\" => self.cycle_split_mode(),
                 "+" | "=" => self.zoom_center(1.25),
                 "-" => self.zoom_center(0.8),
                 "0" => self.viewer.as_mut().map(|v| v.fit_page()).unwrap_or(()),
@@ -2687,6 +3269,9 @@ impl App {
             },
             Key::Character(c) if c == "l" || c == "L" => self.toggle_panel(),
             Key::Character(c) if c == "m" || c == "M" => self.toggle_measures(),
+            Key::Character("r" | "R") if !self.mods.alt_key() && self.goto.is_empty() && !self.goto_focus => {
+                self.rotate_current_page(if self.mods.shift_key() { -90 } else { 90 });
+            }
             Key::Character("j" | "J") if self.goto.is_empty() && !self.goto_focus => {
                 if let Some(v) = &mut self.viewer {
                     v.scroll_by(0.0, 96.0);
@@ -2767,11 +3352,7 @@ impl App {
 
 impl App {
     fn apply_picker_color(&mut self, target: StyleTarget, col: u32) {
-        match target {
-            StyleTarget::Markup => self.annot_style.markup_color = col,
-            StyleTarget::Draw => self.annot_style.draw_color = col,
-            StyleTarget::Cover => self.annot_style.cover_color = col,
-        }
+        self.annot_style.set_color_for(target, col);
     }
 
     fn toggle_color_picker(&mut self, target: StyleTarget, anchor: IRect) {
@@ -2780,11 +3361,7 @@ impl App {
             self.color_picker_layout = None;
             return;
         }
-        let col = match target {
-            StyleTarget::Markup => self.annot_style.markup_color,
-            StyleTarget::Draw => self.annot_style.draw_color,
-            StyleTarget::Cover => self.annot_style.cover_color,
-        };
+        let col = self.annot_style.color_for(target);
         self.color_picker = Some(ColorPickerState::open(target, col, anchor));
     }
 
@@ -2812,15 +3389,7 @@ impl App {
             }
             PickerDrag::Width => {
                 if let Some(t) = layout.width_t_at(lx) {
-                    match target {
-                        StyleTarget::Markup => {
-                            self.annot_style.markup_width_scale = ((0.5 + t * 2.0) * 20.0).round() / 20.0;
-                        }
-                        StyleTarget::Draw => {
-                            self.annot_style.draw_width_pt = ((0.5 + t * 11.5) * 10.0).round() / 10.0;
-                        }
-                        StyleTarget::Cover => {}
-                    }
+                    self.annot_style.set_width_t_for(target, t as f32);
                 }
             }
         }
@@ -2831,8 +3400,8 @@ impl App {
         match a {
             SelAction::SetColor(idx) => {
                 let hex = ANNOT_PALETTE[idx.min(ANNOT_PALETTE.len() - 1)].hex;
-                self.annot_style.markup_color = hex;
-                if let Some(p) = self.color_picker.as_mut().filter(|p| p.target == StyleTarget::Markup) {
+                self.annot_style.highlight_color = hex;
+                if let Some(p) = self.color_picker.as_mut().filter(|p| p.target == StyleTarget::Highlight) {
                     p.set_from_u32(hex);
                 }
                 self.redraw();
@@ -2840,13 +3409,15 @@ impl App {
             }
             SelAction::OpenCustomColor => {
                 if let Some(anchor) = self.action_bar.as_ref().map(|b| b.rect) {
-                    self.toggle_color_picker(StyleTarget::Markup, anchor);
+                    self.toggle_color_picker(StyleTarget::Highlight, anchor);
                 }
                 self.redraw();
                 return;
             }
             SelAction::SetWidth(wi) => {
-                self.annot_style.markup_width_scale = MARKUP_WIDTH_PRESETS[wi.min(MARKUP_WIDTH_PRESETS.len() - 1)];
+                let w = MARKUP_WIDTH_PRESETS[wi.min(MARKUP_WIDTH_PRESETS.len() - 1)];
+                self.annot_style.underline_width_scale = w;
+                self.annot_style.strikeout_width_scale = w;
                 self.redraw();
                 return;
             }
@@ -2878,13 +3449,21 @@ impl App {
             | SelAction::OpenCustomColor
             | SelAction::SetWidth(_) => {}
             SelAction::Underline | SelAction::StrikeOut => {
-                let (kind, done) = if a == SelAction::Underline {
-                    (Markup::Underline, pick("Underlined", "Subrayado", "Unterstrichen", "Souligné", "Sublinhado", "Sottolineato"))
+                let (kind, done, rgb, wscale) = if a == SelAction::Underline {
+                    (
+                        Markup::Underline,
+                        pick("Underlined", "Subrayado", "Unterstrichen", "Souligné", "Sublinhado", "Sottolineato"),
+                        style.underline_rgb(),
+                        style.underline_width_scale,
+                    )
                 } else {
-                    (Markup::StrikeOut, pick("Struck out", "Tachado", "Durchgestrichen", "Barré", "Riscado", "Barrato"))
+                    (
+                        Markup::StrikeOut,
+                        pick("Struck out", "Tachado", "Durchgestrichen", "Barré", "Riscado", "Barrato"),
+                        style.strikeout_rgb(),
+                        style.strikeout_width_scale,
+                    )
                 };
-                let rgb = style.markup_stroke_rgb();
-                let wscale = style.markup_width_scale;
                 let msg = match v.markup_selection_styled(kind, rgb, wscale) {
                     Ok(()) => format!("{done}. {}, {}", undo_hint(), save_hint()),
                     Err(e) => failed(pick("mark it", "marcar", "Markieren", "Marquage", "marcar", "marcare"), e),
@@ -2909,7 +3488,7 @@ impl App {
                 }
             }
             SelAction::Highlight => {
-                let rgb = style.markup_highlight_rgb();
+                let rgb = style.highlight_rgb();
                 let msg = match v.markup_selection_styled(Markup::Highlight, rgb, 1.0) {
                     Ok(()) => format!("{}. {}, {}", pick("Highlighted", "Resaltado", "Hervorgehoben", "Surligné", "Destacado", "Evidenziato"), undo_hint(), save_hint()),
                     Err(e) => failed(pick("highlight", "resaltar", "Hervorheben", "Surlignage", "destacar", "evidenziare"), e),
@@ -2922,6 +3501,7 @@ impl App {
 
     /// Guarda los cambios en el mismo fichero.
     fn save(&mut self) {
+        self.commit_pending_edits();
         let (Some(v), Some(path)) = (self.viewer.as_mut(), self.path.clone()) else {
             return;
         };
@@ -3026,6 +3606,7 @@ impl App {
 
     /// Guarda en otro fichero (elegido por el usuario) y sigue trabajando en él.
     fn save_as(&mut self) {
+        self.commit_pending_edits();
         let Some(v) = self.viewer.as_mut() else { return };
         let current = self.path.clone();
         let mut dlg = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_title(pick("Save as", "Guardar como", "Speichern unter", "Enregistrer sous", "Salvar como", "Salva con nome"));
@@ -3071,15 +3652,38 @@ impl App {
             "Há alterações não salvas. Deseja salvá-las?",
             "Ci sono modifiche non salvate. Vuoi salvarle?",
         );
-        let r = rfd::MessageDialog::new()
+        let mut dlg = rfd::MessageDialog::new()
             .set_title("Cota PDF")
             .set_description(desc)
-            .set_buttons(rfd::MessageButtons::YesNoCancel)
-            .show();
+            .set_buttons(rfd::MessageButtons::YesNoCancel);
+        if let Some(w) = self.window.as_deref() {
+            dlg = dlg.set_parent(w);
+        }
+        let r = dlg.show();
         match r {
             rfd::MessageDialogResult::Yes => {
                 self.save();
-                !self.viewer.as_ref().is_some_and(|v| v.is_dirty())
+                if !self.viewer.as_ref().is_some_and(|v| v.is_dirty()) {
+                    return true;
+                }
+                // No se pudo guardar: decirlo claro y dejar salir igualmente.
+                let why = self.status.lk().clone().unwrap_or_default();
+                let mut dlg = rfd::MessageDialog::new()
+                    .set_title("Cota PDF")
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_description(tr!(
+                        "{why}\n\nContinue without saving? The changes will be lost.",
+                        "{why}\n\n¿Seguir sin guardar? Se perderán los cambios.",
+                        "{why}\n\nOhne Speichern fortfahren? Die Änderungen gehen verloren.",
+                        "{why}\n\nContinuer sans enregistrer ? Les modifications seront perdues.",
+                        "{why}\n\nContinuar sem salvar? As alterações serão perdidas.",
+                        "{why}\n\nContinuare senza salvare? Le modifiche andranno perse."
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNo);
+                if let Some(w) = self.window.as_deref() {
+                    dlg = dlg.set_parent(w);
+                }
+                dlg.show() == rfd::MessageDialogResult::Yes
             }
             rfd::MessageDialogResult::No => {
                 if let (Some(dir), Some(p)) = (recovery_dir(), self.path.as_ref()) {
@@ -3091,27 +3695,59 @@ impl App {
         }
     }
 
-    /// Copia el texto seleccionado al portapapeles (en segundo plano: con
-    /// miles de páginas tarda un poco y la ventana no debe congelarse).
+    /// Writes `text` to the system clipboard on the main UI thread and updates the status message.
+    fn finish_copy(&mut self, text: String, pages: usize) {
+        let chars = text.chars().count();
+        let msg = if chars == 0 {
+            pick(
+                "No extractable text in selection",
+                "No hay texto extraíble en la selección",
+                "Kein extrahierbarer Text in der Auswahl",
+                "Aucun texte extractible dans la sélection",
+                "Nenhum texto extraível na seleção",
+                "Nessun testo estraibile nella selezione",
+            )
+            .to_string()
+        } else if set_clipboard_text(text) {
+            if pages == 1 {
+                tr!("Copied: {chars} characters from 1 page", "Copiado: {chars} caracteres de 1 página", "Kopiert: {chars} Zeichen von 1 Seite", "Copié : {chars} caractères (1 page)", "Copiado: {chars} caracteres de 1 página", "Copiato: {chars} caratteri da 1 pagina")
+            } else {
+                tr!("Copied: {chars} characters from {pages} pages", "Copiado: {chars} caracteres de {pages} páginas", "Kopiert: {chars} Zeichen von {pages} Seiten", "Copié : {chars} caractères ({pages} pages)", "Copiado: {chars} caracteres de {pages} páginas", "Copiato: {chars} caratteri da {pages} pagine")
+            }
+        } else {
+            pick("Couldn't copy to the clipboard", "No se pudo copiar al portapapeles", "Kopieren in die Zwischenablage fehlgeschlagen", "Impossible de copier dans le presse-papiers", "Não foi possível copiar para a área de transferência", "Impossibile copiare negli appunti").to_string()
+        };
+        *self.status.lk() = Some(msg);
+        self.update_title();
+    }
+
+    fn flush_pending_clip(&mut self) {
+        let ready = self.pending_clip.lk().take();
+        if let Some((text, pages)) = ready {
+            self.finish_copy(text, pages);
+        }
+    }
+
+    /// Copia el texto seleccionado al portapapeles.
+    /// Small selections (<= 4 pages) copy synchronously on the main UI thread; huge multi-page
+    /// selections extract text in parallel on a worker thread and hand it back to the main thread.
     fn copy(&mut self) {
         let Some(v) = self.viewer.as_ref().filter(|v| v.has_selection()) else {
             return;
         };
+        if let Some(span) = v.selection_page_span() {
+            if span <= 4 {
+                if let Some(text) = v.selection_text_now() {
+                    self.finish_copy(text, span);
+                    return;
+                }
+            }
+        }
         *self.status.lk() = Some(pick("Copying…", "Copiando…", "Kopiere…", "Copie…", "Copiando…", "Copia in corso…").into());
-        let status = self.status.clone();
+        let pending = self.pending_clip.clone();
         let proxy = self.proxy.clone();
         v.copy_selection(Box::new(move |text, pages| {
-            let chars = text.chars().count();
-            let ok = set_clipboard_text(text);
-            *status.lk() = Some(if ok {
-                if pages == 1 {
-                    tr!("Copied: {chars} characters from 1 page", "Copiado: {chars} caracteres de 1 página", "Kopiert: {chars} Zeichen von 1 Seite", "Copié : {chars} caractères (1 page)", "Copiado: {chars} caracteres de 1 página", "Copiato: {chars} caratteri da 1 pagina")
-                } else {
-                    tr!("Copied: {chars} characters from {pages} pages", "Copiado: {chars} caracteres de {pages} páginas", "Kopiert: {chars} Zeichen von {pages} Seiten", "Copié : {chars} caractères ({pages} pages)", "Copiado: {chars} caracteres de {pages} páginas", "Copiato: {chars} caratteri da {pages} pagine")
-                }
-            } else {
-                pick("Couldn't copy to the clipboard", "No se pudo copiar al portapapeles", "Kopieren in die Zwischenablage fehlgeschlagen", "Impossible de copier dans le presse-papiers", "Não foi possível copiar para a área de transferência", "Impossibile copiare negli appunti").into()
-            });
+            *pending.lk() = Some((text, pages));
             let _ = proxy.send_event(Wake);
         }));
     }
@@ -3369,21 +4005,34 @@ impl ApplicationHandler<Wake> for App {
         self.surface = Some(surface);
         let initial = std::mem::take(&mut self.pending_open);
         if initial.is_empty() {
-            // Restore previous session's open tabs when launching with no CLI files.
+            // Restore previous session's open tabs lazily: only the active tab is parsed eagerly
+            // so even 100+ remembered PDFs reopen instantaneously.
             let prev_tabs: Vec<PathBuf> = self
                 .session
                 .open_tabs
                 .iter()
                 .filter(|p| p.is_file())
-                .take(8)
                 .cloned()
                 .collect();
-            let prev_active = self.session.active_tab;
-            for p in prev_tabs {
-                self.open(p);
-            }
-            if prev_active < self.tabs.len() {
-                self.activate_tab(prev_active);
+            if !prev_tabs.is_empty() {
+                let active_idx = self.session.active_tab.min(prev_tabs.len() - 1);
+                self.tabs = prev_tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        if i == active_idx {
+                            None
+                        } else {
+                            let title = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            Some(TabSlot::Pending { path: p.clone(), title })
+                        }
+                    })
+                    .collect();
+                self.active_tab = active_idx;
+                self.open_into_slot(prev_tabs[active_idx].clone(), "", Some(active_idx));
             }
         } else {
             for p in initial {
@@ -3396,6 +4045,7 @@ impl ApplicationHandler<Wake> for App {
 
     fn user_event(&mut self, _el: &ActiveEventLoop, _e: Wake) {
         self.wake_pending.store(false, Ordering::Release);
+        self.flush_pending_clip();
         self.open_incoming();
         self.autosave_tick();
         let _ = self.check_file_watch();
@@ -3449,12 +4099,15 @@ impl App {
     fn window_event_inner(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                self.commit_pending_edits();
                 if self.confirm_discard_all() {
                     self.save_session_state();
                     el.exit();
                 }
             }
             WindowEvent::Resized(_) => {
+                self.overflow_menu = None;
+                self.settings_menu = None;
                 self.track_window_geom();
                 self.redraw();
             }
@@ -3467,6 +4120,12 @@ impl App {
                 let mode = self.measure_mode();
                 let mrows = if self.mpanel.open { self.measure_rows().1 } else { Vec::new() };
                 let mscales = if self.mpanel.open { self.scale_line() } else { ScaleLine::default() };
+                let split_layout = self.split_rects().map(|(r0, dv, r1)| {
+                    let active = self.viewer.as_ref().map(|v| v.active_pane()).unwrap_or(0);
+                    let (ar, ir) = if active == 0 { (r0, r1) } else { (r1, r0) };
+                    (dv, ar, ir, active)
+                });
+                let div_hot = self.split_drag || self.over_split_divider(self.mouse.x, self.mouse.y);
                 let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
                     return;
                 };
@@ -3508,7 +4167,21 @@ impl App {
                                 pick("This sheet doesn't use layers", "Esta hoja no usa capas", "Dieses Blatt verwendet keine Ebenen", "Cette feuille n'utilise pas de calques", "Esta folha não usa camadas", "Questo foglio non usa livelli")
                                     .to_string()
                             });
-                        v.render(view_px, vw as u32, vh as u32)
+                        if let Some((_, ar, ir, _)) = split_layout {
+                            self.pane_buf.resize(ar.w as usize * ar.h as usize, 0);
+                            let other_off = ir.y as usize * vw + ir.x as usize;
+                            v.render_split_strided(
+                                &mut self.pane_buf,
+                                ar.w,
+                                ar.h,
+                                &mut view_px[other_off..],
+                                vw,
+                                ir.w,
+                                ir.h,
+                            )
+                        } else {
+                            v.render(view_px, vw as u32, vh as u32)
+                        }
                     }
                     None => {
                         if let Some(t) = self.ui_text.as_mut() {
@@ -3573,6 +4246,7 @@ impl App {
                 }
                 self.action_bar = None;
                 self.style_bar = None;
+                self.text_style_bar = None;
                 self.sign_bar = None;
                 self.color_picker_layout = None;
                 self.editor_box = None;
@@ -3580,8 +4254,17 @@ impl App {
                 self.badge_rect = None;
                 self.badge_btn = None;
                 {
+                    let (ov_w, ov_h) = split_layout
+                        .map(|(_, ar, _, _)| (ar.w as usize, ar.h as usize))
+                        .unwrap_or((vw, vh));
+                    let ov_px: &mut [u32] = if split_layout.is_some() {
+                        &mut self.pane_buf
+                    } else {
+                        view_px
+                    };
+                    let (vw, vh) = (ov_w, ov_h);
                     let mut cv = Canvas {
-                        px: view_px,
+                        px: ov_px,
                         w: vw,
                         h: vh,
                     };
@@ -3594,7 +4277,7 @@ impl App {
                             "Enter · Esc",
                             "Invio · Esc",
                         );
-                        self.editor_box = Some(draw_inline_editor_at(
+                        self.editor_box = Some(draw_inline_editor_styled(
                             &mut cv,
                             t,
                             sb,
@@ -3602,6 +4285,9 @@ impl App {
                             edit.cursor(),
                             edit.selection(),
                             hint,
+                            None,
+                            None,
+                            local,
                             scale,
                         ));
                     } else if let (Some(edit), Some(t)) = (&self.editing, self.ui_text.as_mut()) {
@@ -3678,7 +4364,22 @@ impl App {
                     if let (Some((_, _, sp, text)), Some(v), Some(t)) =
                         (&self.text_input, self.viewer.as_ref(), self.ui_text.as_mut())
                     {
-                        let hgt = (12.0 * v.zoom()).max(14.0);
+                        let free = matches!(self.text_target, TextTarget::Free);
+                        // (tamaño, negrita) que se muestran: lo nuevo, o la caja que se edita.
+                        let style = if free {
+                            Some((self.write_size.unwrap_or(12.0), self.write_bold))
+                        } else if matches!(self.text_target, TextTarget::Comment(_)) {
+                            self.free_edit_style
+                        } else {
+                            None
+                        };
+                        let live_px = style.map(|(s, _)| (s * v.zoom()) as f32);
+                        let hgt = match style {
+                            Some((s, _)) => (s * v.zoom()).max(14.0),
+                            None => (12.0 * v.zoom()).max(14.0),
+                        };
+                        let size_label = style.map(|(s, _)| size_label(Some(s), 12.0));
+                        let bold_now = style.is_some_and(|(_, b)| b);
                         let hint = match self.text_target {
                             TextTarget::Free => visor_core::i18n::pick("Shift+Enter: new line · Enter: place · Esc: cancel", "Mayús+Intro: nueva línea · Intro: colocar · Esc: cancelar", "Umschalt+Eingabe: neue Zeile · Eingabe: platzieren · Esc: abbrechen", "Maj+Entrée : nouvelle ligne · Entrée : placer · Échap : annuler", "Shift+Enter: nova linha · Enter: inserir · Esc: cancelar", "Maiusc+Invio: nuova riga · Invio: inserisci · Esc: annulla"),
                             TextTarget::Note => visor_core::i18n::pick("Note · Shift+Enter: new line · Enter: save · Esc: cancel", "Nota · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar", "Notiz · Umschalt+Eingabe: neue Zeile · Eingabe: speichern · Esc: abbrechen", "Note · Maj+Entrée : nouvelle ligne · Entrée : enregistrer · Échap : annuler", "Nota · Shift+Enter: nova linha · Enter: salvar · Esc: cancelar", "Nota · Maiusc+Invio: nuova riga · Invio: salva · Esc: annulla"),
@@ -3692,7 +4393,7 @@ impl App {
                             }
                             TextTarget::Calibrate(_) => visor_core::i18n::pick("Actual length? (e.g. 3.5 m · 350 cm · 1:50) · Enter", "¿Cuánto mide en realidad? (3,5 m · 350 cm · 1:50) · Intro", "Tatsächliche Länge? (z. B. 3,5 m · 350 cm · 1:50) · Eingabe", "Longueur réelle ? (3,5 m · 350 cm · 1:50) · Entrée", "Medida real? (3,5 m · 350 cm · 1:50) · Enter", "Misura reale? (3,5 m · 350 cm · 1:50) · Invio"),
                         };
-                        self.editor_box = Some(draw_inline_editor_at(
+                        self.editor_box = Some(draw_inline_editor_styled(
                             &mut cv,
                             t,
                             (sp.0, sp.1, sp.0 + 220.0 * scale as f64, sp.1 + hgt),
@@ -3700,6 +4401,9 @@ impl App {
                             text.cursor(),
                             text.selection(),
                             hint,
+                            size_label.as_deref().map(|l| (l, bold_now)),
+                            live_px,
+                            local,
                             scale,
                         ));
                     }
@@ -3868,6 +4572,10 @@ impl App {
                                 cv.fill(x0 as i32, y0 as i32, x1 as i32, y1 as i32, cover_col);
                                 draw_annot_frame(&mut cv, (x0 as f64, y0 as f64, x1 as f64, y1 as f64), false, scale);
                             }
+                            Place::Highlight => {
+                                let hw = (self.annot_style.highlight_width_pt * v.zoom()) as f32;
+                                draw_stroke(&mut cv, &f, hw, self.annot_style.highlight_color);
+                            }
                             Place::Pen => draw_stroke(&mut cv, &f, w, draw_col),
                             Place::Shape(kind) if f.len() >= 2 => {
                                 let (a, b) = (f[0], f[f.len() - 1]);
@@ -3910,21 +4618,38 @@ impl App {
                             _ => {}
                         }
                     }
-                    // Floating annotation style bar when Pen, Shape, or Cover is active.
-                    if matches!(self.place, Some(Place::Pen | Place::Shape(_) | Place::Cover))
+                    // Floating typography bar at top of viewport while `Tool::AddText` is armed.
+                    if self.place == Some(Place::Text)
                         && self.top_bar.is_none()
                         && self.text_input.is_none()
                         && self.viewer.is_some()
                     {
                         if let Some(t) = self.ui_text.as_mut() {
-                            self.style_bar = Some(draw_style_bar(
-                                &mut cv,
-                                t,
-                                self.annot_style,
-                                self.place == Some(Place::Cover),
-                                local,
-                                scale,
-                            ));
+                            let lbl = size_label(self.write_size, 12.0);
+                            self.text_style_bar = Some(draw_text_style_bar(&mut cv, t, &lbl, self.write_bold, local, scale));
+                        }
+                    }
+                    // Floating annotation style bar when Highlight, Underline, StrikeOut, Pen, Shape, or Cover is active.
+                    let style_target = match self.place {
+                        Some(Place::Highlight) => Some(StyleTarget::Highlight),
+                        Some(Place::Underline) => Some(StyleTarget::Underline),
+                        Some(Place::StrikeOut) => Some(StyleTarget::StrikeOut),
+                        Some(Place::Pen | Place::Shape(_)) => Some(StyleTarget::Draw),
+                        Some(Place::Cover) => Some(StyleTarget::Cover),
+                        _ => None,
+                    };
+                    if let Some(target) = style_target {
+                        if self.top_bar.is_none() && self.text_input.is_none() && self.viewer.is_some() {
+                            if let Some(t) = self.ui_text.as_mut() {
+                                self.style_bar = Some(draw_style_bar_for(
+                                    &mut cv,
+                                    t,
+                                    self.annot_style,
+                                    target,
+                                    local,
+                                    scale,
+                                ));
+                            }
                         }
                     }
                     // Floating signature bar (resize / change / delete saved signature).
@@ -3998,9 +4723,31 @@ impl App {
                             } else {
                                 pick("Enter: apply · Tab or Shift+Enter: next · Esc: cancel", "Intro: aplicar · Tab o Mayús+Intro: siguiente · Esc: cancelar", "Enter: übernehmen · Tab oder Umschalt+Enter: weiter · Esc: abbrechen", "Entrée : appliquer · Tab ou Maj+Entrée : suivant · Échap : annuler", "Enter: aplicar · Tab ou Shift+Enter: próximo · Esc: cancelar", "Invio: applica · Tab o Maiusc+Invio: successivo · Esc: annulla")
                             };
-                            self.editor_box =
-                                Some(draw_inline_editor_at(&mut cv, t, b, text.text(), text.cursor(), text.selection(), hint, scale));
+                            let auto_pt = v
+                                .form_fields()
+                                .get(*fi)
+                                .map(|f| field_auto_size(f, *wi))
+                                .unwrap_or(12.0);
+                            let shown_pt = self.write_size.unwrap_or(auto_pt);
+                            let label = size_label(Some(shown_pt), 12.0);
+                            let live_px = (shown_pt * v.zoom()) as f32;
+                            self.editor_box = Some(draw_inline_editor_styled(
+                                &mut cv,
+                                t,
+                                b,
+                                text.text(),
+                                text.cursor(),
+                                text.selection(),
+                                hint,
+                                Some((&label, self.write_bold)),
+                                Some(live_px),
+                                local,
+                                scale,
+                            ));
                         }
+                    }
+                    if let (Some((_, m)), Some(t)) = (&self.size_menu, self.ui_text.as_mut()) {
+                        m.draw(&mut cv, t, local, scale);
                     }
                     if let (Some((_, m)), Some(t)) = (&self.field_menu, self.ui_text.as_mut()) {
                         m.draw(&mut cv, t, local, scale);
@@ -4124,7 +4871,9 @@ impl App {
                     // Custom HSV / #HEX color & continuous width popover (above floating bars).
                     if let (Some(picker), Some(t)) = (&self.color_picker, self.ui_text.as_mut()) {
                         let keep = match picker.target {
-                            StyleTarget::Markup => sel_box.is_some(),
+                            StyleTarget::Highlight => sel_box.is_some() || self.place == Some(Place::Highlight),
+                            StyleTarget::Underline => self.place == Some(Place::Underline),
+                            StyleTarget::StrikeOut => self.place == Some(Place::StrikeOut),
                             StyleTarget::Draw => matches!(self.place, Some(Place::Pen | Place::Shape(_))),
                             StyleTarget::Cover => self.place == Some(Place::Cover),
                         };
@@ -4133,6 +4882,84 @@ impl App {
                                 Some(draw_color_picker(&mut cv, t, picker, self.annot_style, local, scale));
                         } else {
                             self.color_picker = None;
+                        }
+                    }
+                }
+                if let Some((dv, ar, ir, active_idx)) = split_layout {
+                    // Composite active pane buffer into `view_px`.
+                    let (aw, ah) = (ar.w as usize, ar.h as usize);
+                    for row in 0..ah {
+                        let dst = (ar.y as usize + row) * vw + ar.x as usize;
+                        let src = row * aw;
+                        view_px[dst..dst + aw].copy_from_slice(&self.pane_buf[src..src + aw]);
+                    }
+                    let other_idx = 1 - active_idx;
+                    let other_info = self.viewer.as_mut().map(|v| {
+                        let pg = v.pane_page(other_idx);
+                        let pages = v.page_count();
+                        let sv = v.pane_scroll_v(other_idx);
+                        (pg, pages, sv)
+                    });
+                    let mut full_cv = Canvas { px: view_px, w: vw, h: vh };
+                    // Crisp 2px top accent bar on the focused pane so active focus is clear.
+                    let accent_h = (2.0 * scale).round().max(2.0) as i32;
+                    full_cv.fill(
+                        ar.x as i32,
+                        ar.y as i32,
+                        (ar.x + ar.w) as i32,
+                        ar.y as i32 + accent_h,
+                        0x4A88FF,
+                    );
+                    // Inactive pane: subtle vertical scrollbar indicator + compact page pill.
+                    if let Some((opg, opages, (py, vy, ty))) = other_info {
+                        if ty > vy + 0.5 && ir.h > 40 {
+                            let sb_w = (6.0 * scale).round().max(4.0) as i32;
+                            let pad = (4.0 * scale).round() as i32;
+                            let track_h = (ir.h as i32 - pad * 2).max(20);
+                            let thumb_h = ((vy / ty) * track_h as f64).round().clamp(24.0 * scale as f64, track_h as f64) as i32;
+                            let frac = (py / (ty - vy).max(1.0)).clamp(0.0, 1.0);
+                            let thumb_y = ir.y as i32 + pad + (frac * (track_h - thumb_h) as f64).round() as i32;
+                            let sx0 = (ir.x + ir.w) as i32 - sb_w - pad;
+                            full_cv.rrect(
+                                sx0 as f32,
+                                thumb_y as f32,
+                                (sx0 + sb_w) as f32,
+                                (thumb_y + thumb_h) as f32,
+                                sb_w as f32 * 0.5,
+                                0x5A6275,
+                            );
+                        }
+                        if let Some(t) = self.ui_text.as_mut() {
+                            let lbl = format!("{} / {}", opg + 1, opages);
+                            let fsz = 11.5 * scale;
+                            let tw = t.width(&lbl, fsz);
+                            let ph = 22.0 * scale;
+                            let pw = tw + 16.0 * scale;
+                            let bx1 = (ir.x + ir.w) as f32 - 14.0 * scale;
+                            let bx0 = (bx1 - pw).max(ir.x as f32 + 6.0 * scale);
+                            let by0 = ir.y as f32 + 8.0 * scale;
+                            full_cv.rrect_framed(bx0, by0, bx0 + pw, by0 + ph, 6.0 * scale, 0x1C1F26, 0x323846);
+                            t.draw(&mut full_cv, bx0 + 8.0 * scale, by0 + ph * 0.5 + fsz * 0.35, &lbl, fsz, 0xB8C0CE);
+                        }
+                    }
+                    // Draggable split divider bar with centered grip dots.
+                    let div_col = if div_hot { 0x4A88FF } else { 0x1A1D24 };
+                    full_cv.fill(
+                        dv.x as i32,
+                        dv.y as i32,
+                        (dv.x + dv.w) as i32,
+                        (dv.y + dv.h) as i32,
+                        div_col,
+                    );
+                    let dot_col = if div_hot { 0xFFFFFF } else { 0x5A6275 };
+                    let (dcx, dcy) = (dv.x as f32 + dv.w as f32 * 0.5, dv.y as f32 + dv.h as f32 * 0.5);
+                    let dot_r = (1.4 * scale).max(1.2);
+                    let dot_step = 6.0 * scale;
+                    for k in [-1.0f32, 0.0, 1.0] {
+                        if dv.h >= dv.w {
+                            full_cv.circle(dcx, dcy + k * dot_step, dot_r, dot_col);
+                        } else {
+                            full_cv.circle(dcx + k * dot_step, dcy, dot_r, dot_col);
                         }
                     }
                 }
@@ -4239,6 +5066,9 @@ impl App {
                                 Place::EditText => Tool::EditText,
                                 Place::Sign => Tool::Sign,
                                 Place::Image => Tool::Image,
+                                Place::Highlight => Tool::Highlight,
+                                Place::Underline => Tool::Underline,
+                                Place::StrikeOut => Tool::StrikeOut,
                                 Place::Note => Tool::Note,
                                 Place::Pen => Tool::Pen,
                                 Place::Shape(Shape::Rect) => Tool::Rect,
@@ -4247,12 +5077,16 @@ impl App {
                                 Place::Cover => Tool::Cover,
                                 Place::Measure | Place::Path(_) | Place::Count | Place::Calibrate => Tool::Measure,
                             }),
+                            overflow_open: self.overflow_menu.is_some(),
+                            split_on: v.split_mode() != SplitMode::Off,
                         },
                         None => ToolbarState {
                             has_doc: false,
                             zoom_pct: 100.0,
                             page_layout: self.page_layout,
                             page_theme: self.page_theme,
+                            overflow_open: self.overflow_menu.is_some(),
+                            split_on: false,
                             ..Default::default()
                         },
                     };
@@ -4276,10 +5110,10 @@ impl App {
                                         .map(|v| (v.title(), v.is_dirty()))
                                         .unwrap_or(("", false));
                                     TabItem { title, dirty, active: true }
-                                } else if let Some(tab) = slot.as_ref() {
+                                } else if let Some(slot) = slot.as_ref() {
                                     TabItem {
-                                        title: tab.viewer.title(),
-                                        dirty: tab.viewer.is_dirty(),
+                                        title: slot.title(),
+                                        dirty: slot.is_dirty(),
                                         active: false,
                                     }
                                 } else {
@@ -4294,6 +5128,9 @@ impl App {
                     self.toolbar = Some(draw_toolbar_at(&mut cv, t, &st, m, tab_h, scale));
                     if let Some(sm) = &self.settings_menu {
                         sm.draw(&mut cv, t, m, scale);
+                    }
+                    if let Some((_, om)) = &self.overflow_menu {
+                        om.draw(&mut cv, t, m, scale);
                     }
                 }
                 } else {
@@ -4339,6 +5176,13 @@ impl App {
                     MouseScrollDelta::LineDelta(x, y) => (x as f64 * 60.0, y as f64 * 60.0),
                     MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                 };
+                // Scrolling over the top tab bar switches tabs smoothly.
+                if !self.fullscreen && !self.tabs.is_empty() && self.mouse.y < self.tab_bar_height() as f64 {
+                    if dy.abs() > 0.1 {
+                        self.switch_tab_delta(if dy > 0.0 { -1 } else { 1 });
+                    }
+                    return;
+                }
                 if self.over_panel() {
                     let h = self.zones().vh;
                     let scale = self.scale();
@@ -4366,14 +5210,48 @@ impl App {
                     return;
                 }
                 let (lx, ly) = self.local();
-                if let Some(v) = &mut self.viewer {
-                    if self.mods.control_key() || self.mods.super_key() {
-                        v.zoom_at(1.0015f64.powf(dy), lx, ly);
-                    } else if self.mods.shift_key() {
-                        v.scroll_by(-dy, 0.0);
-                    } else {
-                        v.scroll_by(-dx, -dy);
+                // Mouse wheel directly over the font-size pill adjusts size smoothly by ±1 pt.
+                let over_size_pill = self
+                    .editor_box
+                    .as_ref()
+                    .and_then(|eb| eb.size_rect())
+                    .or_else(|| self.text_style_bar.as_ref().map(|tb| tb.size_rect()))
+                    .is_some_and(|r| {
+                        let (ix, iy) = (lx as i32, ly as i32);
+                        ix >= r.0 && ix < r.2 && iy >= r.1 && iy < r.3
+                    });
+                if over_size_pill && dy.abs() > 0.1 {
+                    self.nudge_active_font_size(if dy > 0.0 { 1.0 } else { -1.0 });
+                    self.redraw();
+                    return;
+                }
+                // Mouse wheel over the floating annotation style bar adjusts its thickness smoothly.
+                if let Some(target) = self
+                    .style_bar
+                    .as_ref()
+                    .filter(|sb| sb.contains(lx, ly) && sb.target != StyleTarget::Cover)
+                    .map(|sb| sb.target)
+                {
+                    if dy.abs() > 0.1 {
+                        self.annot_style.step_width(target, dy);
+                        self.redraw();
+                        return;
                     }
+                }
+                let hovered_pane = self.pane_at(self.mouse.x, self.mouse.y);
+                let zoom_mod = self.mods.control_key() || self.mods.super_key();
+                let shift_mod = self.mods.shift_key();
+                if let Some(v) = &mut self.viewer {
+                    let (target_pane, plx, ply) = hovered_pane.unwrap_or((v.active_pane(), lx, ly));
+                    v.with_pane(target_pane, |v| {
+                        if zoom_mod {
+                            v.zoom_at(1.0015f64.powf(dy), plx, ply);
+                        } else if shift_mod {
+                            v.scroll_by(-dy, 0.0);
+                        } else {
+                            v.scroll_by(-dx, -dy);
+                        }
+                    });
                     self.redraw();
                 }
             }
@@ -4407,13 +5285,31 @@ impl App {
                 self.mouse = position;
                 self.redraw();
             }
+            WindowEvent::CursorMoved { position, .. } if self.style_bar_drag => {
+                self.mouse = position;
+                let (lx, _) = self.local();
+                if let Some((target, Some(t))) = self.style_bar.as_ref().map(|sb| (sb.target, sb.width_t_at(lx))) {
+                    self.annot_style.set_width_t_for(target, t);
+                    self.redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } if self.drawing.is_some() => {
                 self.mouse = position;
                 self.update_snap();
-                let p = if self.measuring() { self.measure_point(self.local().0, self.local().1) } else { self.local() };
-                let pen = self.place == Some(Place::Pen);
+                let mut p = if self.measuring() { self.measure_point(self.local().0, self.local().1) } else { self.local() };
+                let freehand = matches!(self.place, Some(Place::Pen | Place::Highlight));
+                let straight = self.place == Some(Place::Highlight) && self.mods.shift_key();
                 if let Some((_, pts)) = self.drawing.as_mut() {
-                    if pen {
+                    if straight && !pts.is_empty() {
+                        let a = pts[0];
+                        if (p.0 - a.0).abs() >= (p.1 - a.1).abs() {
+                            p.1 = a.1;
+                        } else {
+                            p.0 = a.0;
+                        }
+                        pts.truncate(1);
+                        pts.push(p);
+                    } else if freehand {
                         let last = *pts.last().unwrap_or(&p);
                         if (p.0 - last.0).hypot(p.1 - last.1) >= 1.5 {
                             pts.push(p);
@@ -4488,6 +5384,17 @@ impl App {
                 }
                 self.redraw();
             }
+            WindowEvent::CursorMoved { position, .. } if self.split_drag => {
+                self.mouse = position;
+                let z = self.zones();
+                let ratio = match self.split_mode() {
+                    SplitMode::Vertical => ((position.x - z.left as f64) / z.vw.max(1) as f64) as f32,
+                    SplitMode::Horizontal => ((position.y - z.top as f64) / z.vh.max(1) as f64) as f32,
+                    SplitMode::Off => self.split_ratio,
+                };
+                self.split_ratio = ratio.clamp(0.2, 0.8);
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } if self.drag_select => {
                 self.mouse = position;
                 let (lx, ly) = self.local();
@@ -4512,6 +5419,9 @@ impl App {
                 // Barras y paneles que reaccionan al ratón: repintar.
                 if self.action_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.style_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
+                    || self.text_style_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
+                    || self.editor_box.as_ref().is_some_and(|b| b.bar_contains(new.0, new.1) || b.bar_contains(old.0, old.1))
+                    || self.size_menu.is_some()
                     || self.sign_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.color_picker_layout.is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.top_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
@@ -4526,8 +5436,28 @@ impl App {
                 {
                     self.redraw();
                 }
-                // Cursor de texto sobre las letras.
-                let inside = new.0 >= 0.0 && new.1 >= 0.0 && new.0 < z.vw as f64 && new.1 < z.vh as f64;
+                // Split divider hover cursor and highlight.
+                let over_div = self.over_split_divider(position.x, position.y);
+                if over_div != self.cursor_split {
+                    self.cursor_split = over_div;
+                    if let Some(w) = &self.window {
+                        w.set_cursor(if over_div {
+                            match self.split_mode() {
+                                SplitMode::Vertical => CursorIcon::EwResize,
+                                SplitMode::Horizontal => CursorIcon::NsResize,
+                                SplitMode::Off => CursorIcon::Default,
+                            }
+                        } else {
+                            CursorIcon::Default
+                        });
+                    }
+                    self.cursor_text = false;
+                    self.cursor_field = false;
+                    self.redraw();
+                }
+                // Cursor de texto sobre las letras (dentro del panel activo).
+                let pr = self.active_pane_rect();
+                let inside = !over_div && new.0 >= 0.0 && new.1 >= 0.0 && new.0 < pr.w as f64 && new.1 < pr.h as f64;
                 let annot = inside
                     .then(|| self.viewer.as_ref().and_then(|v| v.annot_at(new.0, new.1)))
                     .flatten();
@@ -4606,10 +5536,28 @@ impl App {
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
+                let was_drag_select = self.drag_select;
                 self.drag_select = false;
-                let (lx, ly) = self.local();
+                if !pressed && self.style_bar_drag {
+                    self.style_bar_drag = false;
+                    self.redraw();
+                    return;
+                }
+                if !pressed && self.split_drag {
+                    self.split_drag = false;
+                    self.redraw();
+                    return;
+                }
+                let mut lx_ly = self.local();
                 let left_down = pressed && button == MouseButton::Left;
                 if left_down {
+                    if let Some((has_auto, sm)) = self.size_menu.take() {
+                        if let Some(i) = sm.hit(lx_ly.0, lx_ly.1) {
+                            self.pick_font_size_menu(has_auto, i);
+                        }
+                        self.redraw();
+                        return;
+                    }
                     if let Some(sm) = self.settings_menu.take() {
                         if let Some(i) = sm.hit(self.mouse.x, self.mouse.y) {
                             self.settings_menu_pick(i);
@@ -4617,7 +5565,42 @@ impl App {
                         self.redraw();
                         return;
                     }
+                    if let Some((tools, om)) = self.overflow_menu.take() {
+                        if let Some(i) = om.hit(self.mouse.x, self.mouse.y) {
+                            if let Some(&chosen) = tools.get(i) {
+                                self.tool(chosen);
+                            }
+                        }
+                        self.redraw();
+                        return;
+                    }
+                    if self.pad.is_none() && self.over_split_divider(self.mouse.x, self.mouse.y) {
+                        let now = std::time::Instant::now();
+                        if self.last_divider_click.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(350)) {
+                            self.split_ratio = 0.5;
+                            self.last_divider_click = None;
+                        } else {
+                            self.split_drag = true;
+                            self.last_divider_click = Some(now);
+                        }
+                        self.redraw();
+                        return;
+                    }
+                    if self.pad.is_none() {
+                        if let Some((clicked_pane, _, _)) = self.pane_at(self.mouse.x, self.mouse.y) {
+                            if self.viewer.as_ref().is_some_and(|v| v.split_mode() != SplitMode::Off && v.active_pane() != clicked_pane) {
+                                self.commit_pending_edits();
+                                if let Some(v) = self.viewer.as_mut() {
+                                    v.focus_pane(clicked_pane);
+                                }
+                                lx_ly = self.local();
+                                self.update_title();
+                                self.redraw();
+                            }
+                        }
+                    }
                 }
+                let (lx, ly) = lx_ly;
                 if !pressed && self.editor_drag {
                     self.editor_drag = false;
                     return;
@@ -4627,6 +5610,7 @@ impl App {
                         if let Some(act) = eb.hit_action(lx, ly) {
                             match act {
                                 EditorAction::Apply => {
+                                    self.size_menu = None;
                                     if self.text_input.is_some() {
                                         self.commit_text_input();
                                     } else if self.field_edit.is_some() {
@@ -4636,11 +5620,27 @@ impl App {
                                     }
                                 }
                                 EditorAction::Cancel => {
+                                    self.size_menu = None;
                                     self.text_input = None;
                                     self.field_edit = None;
                                     self.editing = None;
+                                    self.size_touched = false;
+                                    self.free_edit_style = None;
                                 }
+                                EditorAction::Smaller => self.step_active_font_size(false),
+                                EditorAction::Bigger => self.step_active_font_size(true),
+                                EditorAction::SizeMenu => {
+                                    if let Some(anchor) = eb.size_rect() {
+                                        self.open_font_size_menu(anchor, self.field_edit.is_some());
+                                    }
+                                }
+                                EditorAction::Bold => self.toggle_active_bold(),
                             }
+                            self.redraw();
+                            return;
+                        }
+                        // Clicking anywhere on the editor bar (e.g. divider/gap) must not dismiss the text box.
+                        if eb.bar_contains(lx, ly) {
                             self.redraw();
                             return;
                         }
@@ -4810,38 +5810,59 @@ impl App {
                         }
                     }
                 }
+                // Floating typography bar when `Tool::AddText` is armed before clicking the page.
+                if left_down && self.in_view() {
+                    if let Some((size_rect, hit)) = self
+                        .text_style_bar
+                        .as_ref()
+                        .filter(|tb| tb.contains(lx, ly))
+                        .map(|tb| (tb.size_rect(), tb.hit(lx, ly)))
+                    {
+                        if let Some(hit) = hit {
+                            match hit {
+                                TextStyleHit::Smaller => self.step_active_font_size(false),
+                                TextStyleHit::Bigger => self.step_active_font_size(true),
+                                TextStyleHit::SizeMenu => self.open_font_size_menu(size_rect, false),
+                                TextStyleHit::Bold => self.toggle_active_bold(),
+                            }
+                            self.redraw();
+                        }
+                        return;
+                    }
+                }
                 // Floating drawing style bar (color swatches, custom HSV/HEX wheel, stroke width pills).
                 if left_down && self.in_view() {
-                    if let Some((rect, hit)) = self
+                    if let Some((rect, target, hit)) = self
                         .style_bar
                         .as_ref()
                         .filter(|sb| sb.contains(lx, ly))
-                        .map(|sb| (sb.rect, sb.hit(lx, ly)))
+                        .map(|sb| (sb.rect, sb.target, sb.hit(lx, ly)))
                     {
                         if let Some(hit) = hit {
-                            let is_cover = self.place == Some(Place::Cover);
                             match hit {
                                 StyleHit::Color(i) => {
-                                    if is_cover {
-                                        let hex = COVER_PALETTE[i.min(COVER_PALETTE.len() - 1)].0;
-                                        self.annot_style.cover_color = hex;
-                                        if let Some(p) = self.color_picker.as_mut().filter(|p| p.target == StyleTarget::Cover) {
-                                            p.set_from_u32(hex);
-                                        }
+                                    let hex = if target == StyleTarget::Cover {
+                                        COVER_PALETTE[i.min(COVER_PALETTE.len() - 1)].0
                                     } else {
-                                        let hex = ANNOT_PALETTE[i.min(ANNOT_PALETTE.len() - 1)].hex;
-                                        self.annot_style.draw_color = hex;
-                                        if let Some(p) = self.color_picker.as_mut().filter(|p| p.target == StyleTarget::Draw) {
-                                            p.set_from_u32(hex);
-                                        }
+                                        ANNOT_PALETTE[i.min(ANNOT_PALETTE.len() - 1)].hex
+                                    };
+                                    self.annot_style.set_color_for(target, hex);
+                                    if let Some(p) = self.color_picker.as_mut().filter(|p| p.target == target) {
+                                        p.set_from_u32(hex);
                                     }
                                 }
                                 StyleHit::CustomColor => {
-                                    let target = if is_cover { StyleTarget::Cover } else { StyleTarget::Draw };
                                     self.toggle_color_picker(target, rect);
                                 }
-                                StyleHit::Width(w) => {
-                                    self.annot_style.draw_width_pt = DRAW_WIDTH_PRESETS[w.min(DRAW_WIDTH_PRESETS.len() - 1)];
+                                StyleHit::WidthDec => {
+                                    self.annot_style.step_width(target, -1.0);
+                                }
+                                StyleHit::WidthInc => {
+                                    self.annot_style.step_width(target, 1.0);
+                                }
+                                StyleHit::WidthSlider(t) => {
+                                    self.annot_style.set_width_t_for(target, t);
+                                    self.style_bar_drag = true;
                                 }
                             }
                             self.redraw();
@@ -4955,6 +5976,36 @@ impl App {
                             }
                             if finish {
                                 self.finish_area();
+                            }
+                            self.redraw();
+                            return;
+                        }
+                        Some(Place::Highlight) => {
+                            if self.text_input.is_some() {
+                                self.commit_text_input();
+                            }
+                            // Smart hybrid highlight: snap to PDF text when started over text;
+                            // otherwise draw a freehand translucent highlighter stroke (for scanned/image PDFs).
+                            if self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly)) {
+                                self.drag_select = true;
+                                self.dragging = true;
+                                self.drag_view = false;
+                            } else if let Some((page, _)) = self.viewer.as_ref().and_then(|v| v.page_point(lx, ly)) {
+                                self.drawing = Some((page, vec![(lx, ly)]));
+                                self.dragging = true;
+                                self.drag_view = false;
+                            }
+                            self.redraw();
+                            return;
+                        }
+                        Some(Place::Underline | Place::StrikeOut) => {
+                            if self.text_input.is_some() {
+                                self.commit_text_input();
+                            }
+                            if self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly)) {
+                                self.drag_select = true;
+                                self.dragging = true;
+                                self.drag_view = false;
                             }
                             self.redraw();
                             return;
@@ -5199,7 +6250,11 @@ impl App {
                 // Clickable PDF hyperlinks (`/Subtype /Link`) when not placing/editing.
                 if left_down && self.in_view() && self.place.is_none() {
                     if let Some(link) = self.viewer.as_ref().and_then(|v| v.link_at(lx, ly)) {
-                        self.follow_nav_target(link.target);
+                        if self.mods.shift_key() && matches!(link.target, NavTarget::Page { .. }) {
+                            self.open_target_in_other_pane(link.target);
+                        } else {
+                            self.follow_nav_target(link.target);
+                        }
                         return;
                     }
                 }
@@ -5256,6 +6311,13 @@ impl App {
                             }
                         }
                         other => {
+                            if button == MouseButton::Right && self.viewer.as_ref().is_some_and(|v| v.has_selection()) {
+                                self.copy();
+                                self.drag_select = false;
+                                self.drag_view = false;
+                                self.redraw();
+                                return;
+                            }
                             self.annot_sel = None;
                             self.markup_click = other;
                             // Double-click over text selects the full word and shows Edit/Markup bar.
@@ -5283,6 +6345,46 @@ impl App {
                 }
                 self.dragging = pressed;
                 if !pressed {
+                    if was_drag_select {
+                        match self.place {
+                            Some(Place::Highlight) => {
+                                let rgb = self.annot_style.highlight_rgb();
+                                if let Some(v) = self.viewer.as_mut().filter(|v| v.has_selection()) {
+                                    let msg = match v.markup_selection_styled(Markup::Highlight, rgb, 1.0) {
+                                        Ok(()) => format!("{} · {}", undo_hint(), esc_hint()),
+                                        Err(e) => failed(pick("highlight", "resaltar", "Hervorheben", "Surlignage", "destacar", "evidenziare"), e),
+                                    };
+                                    v.clear_selection();
+                                    *self.status.lk() = Some(msg);
+                                }
+                            }
+                            Some(Place::Underline) => {
+                                let rgb = self.annot_style.underline_rgb();
+                                let ws = self.annot_style.underline_width_scale;
+                                if let Some(v) = self.viewer.as_mut().filter(|v| v.has_selection()) {
+                                    let msg = match v.markup_selection_styled(Markup::Underline, rgb, ws) {
+                                        Ok(()) => format!("{} · {}", undo_hint(), esc_hint()),
+                                        Err(e) => failed(pick("underline", "subrayar", "Unterstreichen", "Soulignement", "sublinhar", "sottolineare"), e),
+                                    };
+                                    v.clear_selection();
+                                    *self.status.lk() = Some(msg);
+                                }
+                            }
+                            Some(Place::StrikeOut) => {
+                                let rgb = self.annot_style.strikeout_rgb();
+                                let ws = self.annot_style.strikeout_width_scale;
+                                if let Some(v) = self.viewer.as_mut().filter(|v| v.has_selection()) {
+                                    let msg = match v.markup_selection_styled(Markup::StrikeOut, rgb, ws) {
+                                        Ok(()) => format!("{} · {}", undo_hint(), esc_hint()),
+                                        Err(e) => failed(pick("strike out", "tachar", "Durchstreichen", "Barrage", "riscar", "barrare"), e),
+                                    };
+                                    v.clear_selection();
+                                    *self.status.lk() = Some(msg);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     self.drag_select = false;
                     self.redraw();
                 }
@@ -5320,8 +6422,10 @@ fn main() {
         viewer: None,
         tabs: Vec::new(),
         active_tab: 0,
+        closed_tabs: Vec::new(),
         tab_bar: None,
         style_bar: None,
+        style_bar_drag: false,
         sign_bar: None,
         sign_width: SIGN_WIDTH,
         color_picker: None,
@@ -5344,6 +6448,11 @@ fn main() {
         panel: LayerPanel::new(),
         layers: Vec::new(),
         view_buf: Vec::new(),
+        pane_buf: Vec::new(),
+        split_ratio: 0.5,
+        split_drag: false,
+        cursor_split: false,
+        last_divider_click: None,
         thumb_buf: Vec::new(),
         panel_buf: Vec::new(),
         drag_view: false,
@@ -5354,6 +6463,7 @@ fn main() {
         cursor_text: false,
         cursor_field: false,
         status: Arc::new(std::sync::Mutex::new(None)),
+        pending_clip: Arc::new(std::sync::Mutex::new(None)),
         path: None,
         editing: None,
         action_bar: None,
@@ -5376,9 +6486,17 @@ fn main() {
         drag_scroll: None,
         thumb_press: None,
         field_edit: None,
+        write_size: None,
+        write_bold: false,
+        free_edit_style: None,
+        size_touched: false,
+        text_style_bar: None,
+        size_menu: None,
         field_menu: None,
         measure_menu: None,
         settings_menu: None,
+        overflow_menu: None,
+        auto_layers: visor_core::i18n::load_setting("auto_layers").as_deref() == Some("true"),
         badge_rect: None,
         badge_btn: None,
         last_badge: None,
@@ -5502,20 +6620,77 @@ fn edit_key(te: &mut TextEdit, key: Key<&str>, ctrl: bool, shift: bool, multilin
 
 /// Persistent system clipboard handle kept alive for the process lifetime so
 /// Linux X11 clipboard ownership is not dropped immediately after copying.
-fn with_clipboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<R>) -> Option<R> {
+/// Retries transient lock errors (common on Windows when clipboard managers are active)
+/// and recreates the handle if it went stale.
+fn with_clipboard<R>(mut f: impl FnMut(&mut arboard::Clipboard) -> Option<R>) -> Option<R> {
     static CLIP: std::sync::OnceLock<std::sync::Mutex<Option<arboard::Clipboard>>> =
         std::sync::OnceLock::new();
     let mu = CLIP.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = mu.lk();
-    if guard.is_none() {
-        *guard = arboard::Clipboard::new().ok();
+    for attempt in 0..5 {
+        if guard.is_none() {
+            *guard = arboard::Clipboard::new().ok();
+        }
+        if let Some(cb) = guard.as_mut() {
+            if let Some(res) = f(cb) {
+                return Some(res);
+            }
+        }
+        // Reset stale handle and back off briefly before retrying.
+        *guard = None;
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
     }
-    let cb = guard.as_mut()?;
-    f(cb)
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cli_copy(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+            ("wl-copy", &[]),
+        ]
+    };
+    for &(cmd, args) in candidates {
+        let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().is_ok_and(|s| s.success()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn set_clipboard_text(text: String) -> bool {
-    with_clipboard(|cb| cb.set_text(text).ok()).is_some()
+    if with_clipboard(|cb| cb.set_text(text.clone()).ok()).is_some() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if linux_cli_copy(&text) {
+        return true;
+    }
+    false
 }
 
 fn get_clipboard_text() -> Option<String> {
@@ -5601,4 +6776,151 @@ fn paper_msg(what: &str, l: &str) -> String {
         "{what}: {l} no papel. Esta folha não tem escala: Medir → Calibrar para medir em metros",
         "{what}: {l} su carta. Questo foglio non ha scala: Misurare → Calibrare per misurare in metri"
     )
+}
+
+/// Standard font sizes in points stepped by `−` / `+`.
+const FONT_SIZES: [f64; 17] = [6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0, 48.0, 72.0];
+
+/// Curated quick-pick presets shown in the font-size dropdown (`<= 11` items so every entry fits cleanly).
+const MENU_FONT_SIZES: [f64; 10] = [8.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 24.0, 36.0, 48.0];
+
+/// Next standard size up or down from `cur`.
+fn step_size(cur: f64, bigger: bool) -> f64 {
+    if bigger {
+        FONT_SIZES.iter().copied().find(|&s| s > cur + 0.01).unwrap_or(72.0)
+    } else {
+        FONT_SIZES.iter().rev().copied().find(|&s| s < cur - 0.01).unwrap_or(6.0)
+    }
+}
+
+/// Formats a point size cleanly: `"12 pt"` for integers, `"10.5 pt"` if fractional.
+fn size_label(size: Option<f64>, default: f64) -> String {
+    let s = size.unwrap_or(default);
+    if (s - s.round()).abs() < 0.05 {
+        format!("{} pt", s.round() as i32)
+    } else {
+        format!("{s:.1} pt")
+    }
+}
+
+/// Estimates the effective point size a form field uses when its size is automatic.
+fn field_auto_size(field: &visor_core::motor::forms::Field, wi: usize) -> f64 {
+    // Parse `/DA` size if explicitly non-zero (e.g. `"/Helv 11 Tf 0 g"`).
+    let toks: Vec<&str> = field.da.split_whitespace().collect();
+    if let Some(i) = toks.iter().position(|&t| t == "Tf") {
+        if i >= 1 {
+            if let Ok(s) = toks[i - 1].parse::<f64>() {
+                if s > 1.0 && s <= 96.0 {
+                    return s;
+                }
+            }
+        }
+    }
+    if let Some(w) = field.widgets.get(wi) {
+        let h = (w.rect[3] - w.rect[1]).abs();
+        let pad = 2.0f64.min(h * 0.15);
+        if field_is_multiline(field) {
+            return 12.0f64.min(h - 2.0 * pad).max(6.0).round();
+        }
+        return ((h - 2.0 * pad) * 0.78).clamp(6.0, 14.0).round();
+    }
+    12.0
+}
+
+impl App {
+    fn editing_existing_freetext(&self) -> bool {
+        self.text_input.is_some()
+            && matches!(self.text_target, TextTarget::Comment(_))
+            && self.free_edit_style.is_some()
+    }
+
+    fn active_font_size(&self) -> f64 {
+        if self.editing_existing_freetext() {
+            return self.free_edit_style.map(|s| s.0).unwrap_or(12.0);
+        }
+        if let Some(s) = self.write_size {
+            return s;
+        }
+        if let (Some((fi, wi, _)), Some(v)) = (&self.field_edit, self.viewer.as_ref()) {
+            if let Some(f) = v.form_fields().get(*fi) {
+                return field_auto_size(f, *wi);
+            }
+        }
+        12.0
+    }
+
+    fn set_active_font_size(&mut self, size: Option<f64>) {
+        if self.editing_existing_freetext() {
+            if let (Some(st), Some(s)) = (self.free_edit_style.as_mut(), size) {
+                st.0 = s.clamp(6.0, 96.0);
+            }
+        } else {
+            self.write_size = size.map(|s| s.clamp(6.0, 96.0));
+        }
+        self.size_touched = true;
+    }
+
+    fn step_active_font_size(&mut self, bigger: bool) {
+        let cur = self.active_font_size();
+        self.set_active_font_size(Some(step_size(cur, bigger)));
+    }
+
+    fn nudge_active_font_size(&mut self, delta_pt: f64) {
+        let cur = self.active_font_size();
+        let next = (cur + delta_pt).round().clamp(6.0, 96.0);
+        self.set_active_font_size(Some(next));
+    }
+
+    fn toggle_active_bold(&mut self) {
+        if self.editing_existing_freetext() {
+            if let Some(st) = self.free_edit_style.as_mut() {
+                st.1 = !st.1;
+            }
+        } else {
+            self.write_bold = !self.write_bold;
+        }
+        self.size_touched = true;
+    }
+
+    fn open_font_size_menu(&mut self, anchor: IRect, has_auto: bool) {
+        let pr = self.active_pane_rect();
+        let scale = self.scale();
+        let cur = self.active_font_size();
+        let mut items: Vec<String> = Vec::with_capacity(MENU_FONT_SIZES.len() + 1);
+        let mut sel: Option<usize> = None;
+        if has_auto {
+            let auto_pt = self
+                .field_edit
+                .as_ref()
+                .and_then(|(fi, wi, _)| self.viewer.as_ref()?.form_fields().get(*fi).map(|f| field_auto_size(f, *wi)))
+                .unwrap_or(12.0);
+            items.push(format!("Auto ({})", size_label(Some(auto_pt), 12.0)));
+            if self.write_size.is_none() {
+                sel = Some(0);
+            }
+        }
+        for (i, &s) in MENU_FONT_SIZES.iter().enumerate() {
+            items.push(size_label(Some(s), 12.0));
+            if sel.is_none() && (s - cur).abs() < 0.5 {
+                sel = Some(if has_auto { i + 1 } else { i });
+            }
+        }
+        if let Some(t) = self.ui_text.as_ref() {
+            let a = (anchor.0 as f64, anchor.1 as f64, anchor.2 as f64, anchor.3 as f64);
+            let menu = Menu::layout(t, items, a, (pr.w as i32, pr.h as i32), sel, scale);
+            self.size_menu = Some((has_auto, menu));
+        }
+    }
+
+    fn pick_font_size_menu(&mut self, has_auto: bool, idx: usize) {
+        if has_auto {
+            if idx == 0 {
+                self.set_active_font_size(None);
+            } else if let Some(&s) = MENU_FONT_SIZES.get(idx - 1) {
+                self.set_active_font_size(Some(s));
+            }
+        } else if let Some(&s) = MENU_FONT_SIZES.get(idx) {
+            self.set_active_font_size(Some(s));
+        }
+    }
 }
