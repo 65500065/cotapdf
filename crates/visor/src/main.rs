@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_color_picker, draw_inline_editor_styled, draw_input_bar_at, draw_link_pill, draw_rgba_preview, EditorAction,
+    draw_color_picker, draw_confirm_dialog, draw_inline_editor_styled, draw_input_bar_at, draw_link_pill,
+    draw_rgba_preview, ConfirmAction, ConfirmDialogLayout, EditorAction,
     EditorBox, draw_search_bar, draw_sign_bar, draw_style_bar_for, draw_tab_bar, draw_text_style_bar, draw_toolbar_at,
     draw_welcome_with_recents, format_hex, group_layers, ActionBar, AnnotStyle, ColorPickerLayout,
     ColorPickerState, draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, OutlineAction,
@@ -320,6 +321,22 @@ struct App {
     annot_resize: Option<(usize, (f64, f64))>,
     /// Tirador bajo el ratón (para el cursor de redimensionar).
     cursor_handle: Option<usize>,
+    /// In-app non-blocking confirmation modal for unsaved changes (tab close, reload, or app exit).
+    close_prompt: Option<ClosePrompt>,
+    close_prompt_layout: Option<ConfirmDialogLayout>,
+}
+
+#[derive(Clone, Debug)]
+enum ClosePromptKind {
+    CloseTab { return_to: Option<usize> },
+    QuitApp { idx: usize },
+    Reload,
+}
+
+#[derive(Clone, Debug)]
+struct ClosePrompt {
+    kind: ClosePromptKind,
+    save_error: Option<String>,
 }
 
 /// Cómo se describe una escala al usuario.
@@ -734,24 +751,63 @@ impl App {
         if idx >= self.tabs.len() {
             return true;
         }
-        // Closing an unloaded pending tab doesn't need to parse it first.
-        if idx != self.active_tab && matches!(self.tabs[idx], Some(TabSlot::Pending { .. })) {
-            if let Some(TabSlot::Pending { path, .. }) = self.tabs.remove(idx) {
-                self.closed_tabs.push(path);
-            }
-            if idx < self.active_tab {
-                self.active_tab -= 1;
-            }
-            self.save_session_state();
-            self.update_title();
-            self.redraw();
-            return true;
-        }
+        // Closing a clean inactive tab (loaded or pending) doesn't need to switch away from the active tab.
         if idx != self.active_tab {
+            let dirty = self.tabs[idx].as_ref().is_some_and(|t| t.is_dirty());
+            if !dirty {
+                match self.tabs.remove(idx) {
+                    Some(TabSlot::Loaded(tab)) => {
+                        self.session.record(
+                            &tab.path,
+                            tab.viewer.current_page(),
+                            tab.viewer.scroll_v().0,
+                            tab.viewer.zoom(),
+                        );
+                        self.closed_tabs.push(tab.path);
+                    }
+                    Some(TabSlot::Pending { path, .. }) => {
+                        self.closed_tabs.push(path);
+                    }
+                    None => {}
+                }
+                if idx < self.active_tab {
+                    self.active_tab -= 1;
+                }
+                self.save_session_state();
+                self.update_title();
+                self.redraw();
+                return true;
+            }
+            // Dirty inactive tab: switch to it so the user sees which document has unsaved edits,
+            // then show the non-blocking in-app confirmation modal.
+            let prev = self.active_tab;
+            let return_to = Some(if idx < prev { prev - 1 } else { prev });
             self.activate_tab(idx);
-        }
-        if !self.confirm_discard() {
+            self.close_prompt = Some(ClosePrompt {
+                kind: ClosePromptKind::CloseTab { return_to },
+                save_error: None,
+            });
+            self.redraw();
             return false;
+        }
+
+        self.commit_pending_edits();
+        if self.viewer.as_ref().is_some_and(|v| v.is_dirty()) {
+            self.close_prompt = Some(ClosePrompt {
+                kind: ClosePromptKind::CloseTab { return_to: None },
+                save_error: None,
+            });
+            self.redraw();
+            return false;
+        }
+        self.finish_close_active_tab(None);
+        true
+    }
+
+    fn finish_close_active_tab(&mut self, return_to: Option<usize>) {
+        let idx = self.active_tab;
+        if idx >= self.tabs.len() {
+            return;
         }
         self.clear_transient_ui();
         if let (Some(v), Some(p)) = (self.viewer.as_ref(), self.path.as_ref()) {
@@ -782,7 +838,9 @@ impl App {
             *self.status.lk() = None;
             registro::documento(None);
         } else {
-            let next = idx.min(self.tabs.len() - 1);
+            let next = return_to
+                .unwrap_or(idx)
+                .min(self.tabs.len() - 1);
             // Active slot was already removed, so load `next` directly.
             match self.tabs[next].take() {
                 Some(TabSlot::Loaded(tab)) => {
@@ -810,7 +868,7 @@ impl App {
                 Some(TabSlot::Pending { path, .. }) => {
                     self.active_tab = next;
                     self.open_into_slot(path, "", Some(next));
-                    return true;
+                    return;
                 }
                 None => {}
             }
@@ -818,31 +876,92 @@ impl App {
         self.save_session_state();
         self.update_title();
         self.redraw();
-        true
     }
 
-    fn confirm_discard_all(&mut self) -> bool {
-        let count = self.tabs.len();
-        for i in 0..count {
+    fn next_dirty_tab(&self, start: usize) -> Option<usize> {
+        for i in start..self.tabs.len() {
             let dirty = if i == self.active_tab {
                 self.viewer.as_ref().is_some_and(|v| v.is_dirty())
             } else {
                 self.tabs[i].as_ref().is_some_and(|t| t.is_dirty())
             };
             if dirty {
-                if i != self.active_tab {
-                    self.activate_tab(i);
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn request_quit(&mut self, el: &ActiveEventLoop) {
+        self.commit_pending_edits();
+        if let Some(i) = self.next_dirty_tab(0) {
+            if i != self.active_tab {
+                self.activate_tab(i);
+            }
+            self.close_prompt = Some(ClosePrompt {
+                kind: ClosePromptKind::QuitApp { idx: i },
+                save_error: None,
+            });
+            self.redraw();
+        } else {
+            self.save_session_state();
+            el.exit();
+        }
+    }
+
+    fn handle_close_prompt(&mut self, action: ConfirmAction, el: &ActiveEventLoop) {
+        let Some(prompt) = self.close_prompt.take() else { return };
+        self.close_prompt_layout = None;
+        match action {
+            ConfirmAction::Cancel => {
+                self.redraw();
+                return;
+            }
+            ConfirmAction::Primary => {
+                self.save();
+                if self.viewer.as_ref().is_some_and(|v| v.is_dirty()) {
+                    let why = self.status.lk().clone().unwrap_or_default();
+                    self.close_prompt = Some(ClosePrompt {
+                        kind: prompt.kind,
+                        save_error: Some(why),
+                    });
+                    self.redraw();
+                    return;
                 }
-                if !self.confirm_discard() {
-                    return false;
+            }
+            ConfirmAction::Secondary => {
+                if let (Some(dir), Some(p)) = (recovery_dir(), self.path.as_ref()) {
+                    visor_core::guardar::borrar_recuperacion(&dir, p);
                 }
             }
         }
-        true
+        match prompt.kind {
+            ClosePromptKind::CloseTab { return_to } => {
+                self.finish_close_active_tab(return_to);
+            }
+            ClosePromptKind::Reload => {
+                self.perform_reload_current(false);
+            }
+            ClosePromptKind::QuitApp { idx } => {
+                if let Some(next) = self.next_dirty_tab(idx + 1) {
+                    if next != self.active_tab {
+                        self.activate_tab(next);
+                    }
+                    self.close_prompt = Some(ClosePrompt {
+                        kind: ClosePromptKind::QuitApp { idx: next },
+                        save_error: None,
+                    });
+                    self.redraw();
+                } else {
+                    self.save_session_state();
+                    el.exit();
+                }
+            }
+        }
     }
 
     fn reload_current(&mut self, auto: bool) {
-        let Some(path) = self.path.clone() else { return };
+        let Some(_) = self.path.as_ref() else { return };
         let is_dirty = self.viewer.as_ref().is_some_and(|v| v.is_dirty());
         if auto && is_dirty {
             if !self.watch_dirty_notified {
@@ -863,9 +982,19 @@ impl App {
             }
             return;
         }
-        if !auto && is_dirty && !self.confirm_discard() {
+        if !auto && is_dirty {
+            self.close_prompt = Some(ClosePrompt {
+                kind: ClosePromptKind::Reload,
+                save_error: None,
+            });
+            self.redraw();
             return;
         }
+        self.perform_reload_current(auto);
+    }
+
+    fn perform_reload_current(&mut self, auto: bool) {
+        let Some(path) = self.path.clone() else { return };
         let pw = self.active_password.clone();
         let res = {
             let Some(v) = self.viewer.as_mut() else { return };
@@ -2767,6 +2896,24 @@ impl App {
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
         // Panel de firma abierto: Esc lo cierra.
+        if let Some(prompt) = &self.close_prompt {
+            let has_primary = prompt.save_error.is_none();
+            match key.as_ref() {
+                Key::Named(NamedKey::Escape) => {
+                    self.handle_close_prompt(ConfirmAction::Cancel, el);
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let action = if has_primary {
+                        ConfirmAction::Primary
+                    } else {
+                        ConfirmAction::Secondary
+                    };
+                    self.handle_close_prompt(action, el);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.pad.is_some() {
             if key.as_ref() == Key::Named(NamedKey::Escape) {
                 self.pad = None;
@@ -3260,10 +3407,7 @@ impl App {
                     }
                 }
                 "q" | "Q" => {
-                    if self.confirm_discard_all() {
-                        self.save_session_state();
-                        el.exit();
-                    }
+                    self.request_quit(el);
                 }
                 _ => {}
             },
@@ -3637,62 +3781,6 @@ impl App {
         };
         *self.status.lk() = Some(msg);
         self.update_title();
-    }
-
-    /// Si hay cambios sin guardar, pregunta. Devuelve false si se cancela.
-    fn confirm_discard(&mut self) -> bool {
-        if !self.viewer.as_ref().is_some_and(|v| v.is_dirty()) {
-            return true;
-        }
-        let desc = visor_core::i18n::pick(
-            "You have unsaved changes. Would you like to save them?",
-            "Hay cambios sin guardar. ¿Quieres guardarlos?",
-            "Es gibt ungespeicherte Änderungen. Möchten Sie sie speichern?",
-            "Vous avez des modifications non enregistrées. Voulez-vous les enregistrer ?",
-            "Há alterações não salvas. Deseja salvá-las?",
-            "Ci sono modifiche non salvate. Vuoi salvarle?",
-        );
-        let mut dlg = rfd::MessageDialog::new()
-            .set_title("Cota PDF")
-            .set_description(desc)
-            .set_buttons(rfd::MessageButtons::YesNoCancel);
-        if let Some(w) = self.window.as_deref() {
-            dlg = dlg.set_parent(w);
-        }
-        let r = dlg.show();
-        match r {
-            rfd::MessageDialogResult::Yes => {
-                self.save();
-                if !self.viewer.as_ref().is_some_and(|v| v.is_dirty()) {
-                    return true;
-                }
-                // No se pudo guardar: decirlo claro y dejar salir igualmente.
-                let why = self.status.lk().clone().unwrap_or_default();
-                let mut dlg = rfd::MessageDialog::new()
-                    .set_title("Cota PDF")
-                    .set_level(rfd::MessageLevel::Warning)
-                    .set_description(tr!(
-                        "{why}\n\nContinue without saving? The changes will be lost.",
-                        "{why}\n\n¿Seguir sin guardar? Se perderán los cambios.",
-                        "{why}\n\nOhne Speichern fortfahren? Die Änderungen gehen verloren.",
-                        "{why}\n\nContinuer sans enregistrer ? Les modifications seront perdues.",
-                        "{why}\n\nContinuar sem salvar? As alterações serão perdidas.",
-                        "{why}\n\nContinuare senza salvare? Le modifiche andranno perse."
-                    ))
-                    .set_buttons(rfd::MessageButtons::YesNo);
-                if let Some(w) = self.window.as_deref() {
-                    dlg = dlg.set_parent(w);
-                }
-                dlg.show() == rfd::MessageDialogResult::Yes
-            }
-            rfd::MessageDialogResult::No => {
-                if let (Some(dir), Some(p)) = (recovery_dir(), self.path.as_ref()) {
-                    visor_core::guardar::borrar_recuperacion(&dir, p);
-                }
-                true
-            }
-            _ => false,
-        }
     }
 
     /// Writes `text` to the system clipboard on the main UI thread and updates the status message.
@@ -4099,11 +4187,7 @@ impl App {
     fn window_event_inner(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.commit_pending_edits();
-                if self.confirm_discard_all() {
-                    self.save_session_state();
-                    el.exit();
-                }
+                self.request_quit(el);
             }
             WindowEvent::Resized(_) => {
                 self.overflow_menu = None;
@@ -5147,6 +5231,82 @@ impl App {
                         pad.draw(&mut cv, t, Some((self.mouse.x, self.mouse.y)), scale);
                     }
                 }
+                if let Some(prompt) = &self.close_prompt {
+                    if let Some(t) = self.ui_text.as_mut() {
+                        let mut cv = Canvas {
+                            px: &mut buf,
+                            w: fw,
+                            h: fh,
+                        };
+                        let name = self
+                            .path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "PDF".into());
+                        let (title, msg, primary, secondary, danger) = if let Some(why) = &prompt.save_error {
+                            (
+                                pick(
+                                    "Could not save changes",
+                                    "No se pudieron guardar los cambios",
+                                    "Änderungen konnten nicht gespeichert werden",
+                                    "Impossible d'enregistrer les modifications",
+                                    "Não foi possível salvar as alterações",
+                                    "Impossibile salvare le modifiche",
+                                ),
+                                tr!(
+                                    "{why}\n\nDiscard changes to {name} anyway? Unsaved edits will be lost.",
+                                    "{why}\n\n¿Descartar los cambios en {name} igualmente? Se perderán las ediciones sin guardar.",
+                                    "{why}\n\nÄnderungen an {name} trotzdem verwerfen? Ungespeicherte Bearbeitungen gehen verloren.",
+                                    "{why}\n\nIgnorer quand même les modifications de {name} ? Les modifications non enregistrées seront perdues.",
+                                    "{why}\n\nDescartar as alterações em {name} mesmo assim? As edições não salvas serão perdidas.",
+                                    "{why}\n\nScartare comunque le modifiche a {name}? Le modifiche non salvate andranno perse."
+                                ),
+                                None,
+                                pick("Discard", "Descartar", "Verwerfen", "Ignorer", "Descartar", "Scarta"),
+                                true,
+                            )
+                        } else {
+                            (
+                                pick(
+                                    "Unsaved changes",
+                                    "Cambios sin guardar",
+                                    "Ungespeicherte Änderungen",
+                                    "Modifications non enregistrées",
+                                    "Alterações não salvas",
+                                    "Modifiche non salvate",
+                                ),
+                                tr!(
+                                    "Save changes to {name} before closing?",
+                                    "¿Guardar los cambios en {name} antes de cerrar?",
+                                    "Änderungen an {name} vor dem Schließen speichern?",
+                                    "Enregistrer les modifications de {name} avant de fermer ?",
+                                    "Salvar as alterações em {name} antes de fechar?",
+                                    "Salvare le modifiche a {name} prima di chiudere?"
+                                ),
+                                Some(pick("Save", "Guardar", "Speichern", "Enregistrer", "Salvar", "Salva")),
+                                pick("Don't Save", "No guardar", "Nicht speichern", "Ne pas enregistrer", "Não salvar", "Non salvare"),
+                                false,
+                            )
+                        };
+                        let cancel = pick("Cancel", "Cancelar", "Abbrechen", "Annuler", "Cancelar", "Annulla");
+                        let layout = draw_confirm_dialog(
+                            &mut cv,
+                            t,
+                            title,
+                            &msg,
+                            primary,
+                            secondary,
+                            cancel,
+                            danger,
+                            Some((self.mouse.x, self.mouse.y)),
+                            scale,
+                        );
+                        self.close_prompt_layout = Some(layout);
+                    }
+                } else {
+                    self.close_prompt_layout = None;
+                }
                 let _ = buf.present();
                 self.render_wake_due = wake;
                 let watch_wake = self
@@ -5172,6 +5332,9 @@ impl App {
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.close_prompt.is_some() {
+                    return;
+                }
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x as f64 * 60.0, y as f64 * 60.0),
                     MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
@@ -5404,6 +5567,11 @@ impl App {
                 self.redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.close_prompt.is_some() {
+                    self.mouse = position;
+                    self.redraw();
+                    return;
+                }
                 if self.measuring() {
                     // Imán, goma elástica del área y la escala de la hoja bajo el ratón.
                     self.mouse = position;
@@ -5535,6 +5703,17 @@ impl App {
                 button: button @ (MouseButton::Left | MouseButton::Middle | MouseButton::Right),
                 ..
             } => {
+                if self.close_prompt.is_some() {
+                    if state == ElementState::Pressed && button == MouseButton::Left {
+                        if let Some(action) = self
+                            .close_prompt_layout
+                            .and_then(|l| l.hit(self.mouse.x, self.mouse.y))
+                        {
+                            self.handle_close_prompt(action, el);
+                        }
+                    }
+                    return;
+                }
                 let pressed = state == ElementState::Pressed;
                 let was_drag_select = self.drag_select;
                 self.drag_select = false;
@@ -6528,6 +6707,8 @@ fn main() {
         autosaved_edits: 0,
         annot_resize: None,
         cursor_handle: None,
+        close_prompt: None,
+        close_prompt_layout: None,
     };
     if let Some(server) = server {
         let proxy = app.proxy.clone();

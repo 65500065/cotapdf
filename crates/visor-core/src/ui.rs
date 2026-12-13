@@ -5821,3 +5821,217 @@ pub fn draw_link_pill(cv: &mut Canvas, text: &mut Text, label: &str, scale: f32)
     cv.rrect_framed(x0, y0, x0 + w, y0 + h, 6.0 * scale, SURFACE_DARK, BORDER);
     text.draw(cv, x0 + pad_x, y0 + h * 0.5 + size * 0.35, &shown, size, ACTIVE_ICON);
 }
+
+/// User choice in the in-app confirmation modal (e.g. unsaved changes on tab/window close).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmAction {
+    Primary,
+    Secondary,
+    Cancel,
+}
+
+/// Hit-test geometry of the in-app confirmation modal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConfirmDialogLayout {
+    pub card: (i32, i32, i32, i32),
+    pub primary: Option<(i32, i32, i32, i32)>,
+    pub secondary: (i32, i32, i32, i32),
+    pub cancel: (i32, i32, i32, i32),
+}
+
+impl ConfirmDialogLayout {
+    pub fn hit(&self, x: f64, y: f64) -> Option<ConfirmAction> {
+        let inside = |r: (i32, i32, i32, i32)| {
+            let (ix, iy) = (x as i32, y as i32);
+            ix >= r.0 && ix < r.2 && iy >= r.1 && iy < r.3
+        };
+        if let Some(r) = self.primary {
+            if inside(r) {
+                return Some(ConfirmAction::Primary);
+            }
+        }
+        if inside(self.secondary) {
+            return Some(ConfirmAction::Secondary);
+        }
+        if inside(self.cancel) {
+            return Some(ConfirmAction::Cancel);
+        }
+        if !inside(self.card) {
+            return Some(ConfirmAction::Cancel);
+        }
+        None
+    }
+
+    pub fn button_at(&self, x: f64, y: f64) -> Option<ConfirmAction> {
+        let inside = |r: (i32, i32, i32, i32)| {
+            let (ix, iy) = (x as i32, y as i32);
+            ix >= r.0 && ix < r.2 && iy >= r.1 && iy < r.3
+        };
+        if let Some(r) = self.primary {
+            if inside(r) {
+                return Some(ConfirmAction::Primary);
+            }
+        }
+        if inside(self.secondary) {
+            return Some(ConfirmAction::Secondary);
+        }
+        if inside(self.cancel) {
+            return Some(ConfirmAction::Cancel);
+        }
+        None
+    }
+}
+
+fn wrap_dialog_lines(text: &mut Text, msg: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in msg.split('\n') {
+        let para = para.trim();
+        if para.is_empty() {
+            if !out.is_empty() {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if text.width(&candidate, size) <= max_w || line.is_empty() {
+                line = candidate;
+            } else {
+                out.push(line);
+                line = word.to_string();
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    if out.len() > 6 {
+        out.truncate(6);
+    }
+    out
+}
+
+/// Draws a centered, non-blocking in-app confirmation modal over a dimmed backdrop.
+/// Used instead of OS-modal `MessageBox` dialogs so closing tabs or the window never
+/// deadlocks `winit` or locks the parent window behind an unreachable native popup.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_confirm_dialog(
+    cv: &mut Canvas,
+    text: &mut Text,
+    title: &str,
+    message: &str,
+    primary_label: Option<&str>,
+    secondary_label: &str,
+    cancel_label: &str,
+    danger_secondary: bool,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> ConfirmDialogLayout {
+    // Dim the background behind the modal card.
+    for p in cv.px.iter_mut() {
+        let (r, g, b) = ((*p >> 16) & 0xFF, (*p >> 8) & 0xFF, *p & 0xFF);
+        *p = ((r * 2 / 5) << 16) | ((g * 2 / 5) << 8) | (b * 2 / 5);
+    }
+
+    let pad = 22.0 * scale;
+    let title_sz = 15.5 * scale;
+    let body_sz = 13.0 * scale;
+    let btn_sz = 13.0 * scale;
+    let btn_h = (34.0 * scale).round() as i32;
+    let gap = (10.0 * scale).round() as i32;
+
+    let min_btn_w = 84.0 * scale;
+    let btn_w = |lbl: &str, t: &mut Text| -> i32 {
+        (t.width(lbl, btn_sz) + 28.0 * scale).max(min_btn_w).round() as i32
+    };
+    let cw = btn_w(cancel_label, text);
+    let sw = btn_w(secondary_label, text);
+    let pw = primary_label.map(|l| btn_w(l, text));
+    let buttons_total_w = cw + gap + sw + pw.map_or(0, |w| gap + w);
+
+    let max_card_w = (cv.w as f32 - 32.0 * scale).max(260.0 * scale);
+    let card_w = (buttons_total_w as f32 + pad * 2.0)
+        .max(430.0 * scale)
+        .min(max_card_w)
+        .round() as i32;
+    let inner_w = (card_w as f32 - pad * 2.0).max(120.0 * scale);
+    let lines = wrap_dialog_lines(text, message, body_sz, inner_w);
+    let line_h = 20.0 * scale;
+    let body_h = (lines.len().max(1) as f32) * line_h;
+    let card_h = (pad + 26.0 * scale + body_h + 22.0 * scale + btn_h as f32 + pad).round() as i32;
+
+    let x0 = ((cv.w as i32 - card_w) / 2).max(8);
+    let y0 = ((cv.h as i32 - card_h) / 2).max(8);
+    let x1 = x0 + card_w;
+    let y1 = y0 + card_h;
+
+    cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, y1 as f32, 12.0 * scale, BG, BORDER);
+
+    let shown_title = text.fit(title, title_sz, inner_w);
+    text.draw(cv, x0 as f32 + pad, y0 as f32 + pad + 14.0 * scale, &shown_title, title_sz, TEXT);
+
+    let mut ty = y0 as f32 + pad + 42.0 * scale;
+    for l in &lines {
+        if !l.is_empty() {
+            text.draw(cv, x0 as f32 + pad, ty, l, body_sz, DIM);
+        }
+        ty += line_h;
+    }
+
+    let by1 = y1 - pad.round() as i32;
+    let by0 = by1 - btn_h;
+    let mut rx = x1 - pad.round() as i32;
+
+    let primary_rect = pw.map(|w| {
+        let r = (rx - w, by0, rx, by1);
+        rx -= w + gap;
+        r
+    });
+    let secondary_rect = (rx - sw, by0, rx, by1);
+    rx -= sw + gap;
+    let cancel_rect = (rx - cw, by0, rx, by1);
+
+    let layout = ConfirmDialogLayout {
+        card: (x0, y0, x1, y1),
+        primary: primary_rect,
+        secondary: secondary_rect,
+        cancel: cancel_rect,
+    };
+    let hover = mouse.and_then(|(mx, my)| layout.button_at(mx, my));
+
+    let draw_btn = |cv: &mut Canvas, text: &mut Text, r: (i32, i32, i32, i32), label: &str, col: u32, fg: u32| {
+        cv.rrect(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 7.0 * scale, col);
+        let lw = text.width(label, btn_sz);
+        text.draw(
+            cv,
+            (r.0 + r.2) as f32 * 0.5 - lw * 0.5,
+            (r.1 + r.3) as f32 * 0.5 + btn_sz * 0.36,
+            label,
+            btn_sz,
+            fg,
+        );
+    };
+
+    let cancel_col = if hover == Some(ConfirmAction::Cancel) { HOVER } else { BUTTON };
+    draw_btn(cv, text, cancel_rect, cancel_label, cancel_col, TEXT);
+
+    let sec_col = match (danger_secondary, hover == Some(ConfirmAction::Secondary)) {
+        (true, true) => 0xD64538,
+        (true, false) => 0xB83A3A,
+        (false, true) => 0x6A3434,
+        (false, false) => BUTTON,
+    };
+    draw_btn(cv, text, secondary_rect, secondary_label, sec_col, 0xFFFFFF);
+
+    if let (Some(r), Some(lbl)) = (primary_rect, primary_label) {
+        let pri_col = if hover == Some(ConfirmAction::Primary) { 0x5E9BFF } else { ACCENT };
+        draw_btn(cv, text, r, lbl, pri_col, 0xFFFFFF);
+    }
+
+    layout
+}

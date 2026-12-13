@@ -1164,3 +1164,70 @@ fn per_tool_markup_styles_and_freehand_scanned_highlighter() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn in_app_confirm_dialog_hit_testing() {
+    use visor_core::ui::{draw_confirm_dialog, ConfirmAction};
+    let mut px = vec![0x3B3E43u32; 900 * 600];
+    let mut cv = Canvas {
+        px: &mut px,
+        w: 900,
+        h: 600,
+    };
+    let mut text = Text::new(false).expect("ui font");
+    let layout = draw_confirm_dialog(
+        &mut cv,
+        &mut text,
+        "Unsaved changes",
+        "Save changes to report.pdf before closing?",
+        Some("Save"),
+        "Don't Save",
+        "Cancel",
+        false,
+        None,
+        1.0,
+    );
+    let pri = layout.primary.expect("primary Save button");
+    assert_eq!(
+        layout.hit((pri.0 + pri.2) as f64 * 0.5, (pri.1 + pri.3) as f64 * 0.5),
+        Some(ConfirmAction::Primary)
+    );
+    let sec = layout.secondary;
+    assert_eq!(
+        layout.hit((sec.0 + sec.2) as f64 * 0.5, (sec.1 + sec.3) as f64 * 0.5),
+        Some(ConfirmAction::Secondary)
+    );
+    let can = layout.cancel;
+    assert_eq!(
+        layout.hit((can.0 + can.2) as f64 * 0.5, (can.1 + can.3) as f64 * 0.5),
+        Some(ConfirmAction::Cancel)
+    );
+    // Clicking outside the modal card cleanly cancels instead of freezing.
+    assert_eq!(layout.hit(5.0, 5.0), Some(ConfirmAction::Cancel));
+    // Clicking inside the card background does nothing.
+    assert_eq!(
+        layout.hit((layout.card.0 + 10) as f64, (layout.card.1 + 10) as f64),
+        None
+    );
+    // Save-failed fallback mode omits the primary button.
+    let err_layout = draw_confirm_dialog(
+        &mut cv,
+        &mut text,
+        "Could not save changes",
+        "Permission denied\n\nDiscard changes anyway?",
+        None,
+        "Discard",
+        "Cancel",
+        true,
+        None,
+        1.0,
+    );
+    assert!(err_layout.primary.is_none());
+    assert_eq!(
+        err_layout.hit(
+            (err_layout.secondary.0 + err_layout.secondary.2) as f64 * 0.5,
+            (err_layout.secondary.1 + err_layout.secondary.3) as f64 * 0.5
+        ),
+        Some(ConfirmAction::Secondary)
+    );
+}
