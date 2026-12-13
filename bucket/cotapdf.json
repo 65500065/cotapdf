@@ -1,16 +1,16 @@
 {
-    "version": "0.1.6",
+    "version": "0.1.7",
     "description": "Fast PDF reader, editor, and CAD measurement tool written from scratch in Rust",
     "homepage": "https://github.com/robexe7/cotapdf",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/robexe7/cotapdf/releases/download/v0.1.6/CotaPDF-0.1.6-portable-x64.exe#/cotapdf.exe",
-            "hash": "77c51abd52973570e4c2b30b4f042a03bc1157223706acfe227f88074a59438b"
+            "url": "https://github.com/robexe7/cotapdf/releases/download/v0.1.7/CotaPDF-0.1.7-portable-x64.exe#/cotapdf.exe",
+            "hash": "65a0fa801ea825f8a0df3fe092304a78942dadf24632aa00b8b5ff90943b2a24"
         },
         "arm64": {
-            "url": "https://github.com/robexe7/cotapdf/releases/download/v0.1.6/CotaPDF-0.1.6-portable-arm64.exe#/cotapdf.exe",
-            "hash": "a3e2725375ee07924373dc6f5ba210088e4691f38e81cfb3757e356156f2a6d6"
+            "url": "https://github.com/robexe7/cotapdf/releases/download/v0.1.7/CotaPDF-0.1.7-portable-arm64.exe#/cotapdf.exe",
+            "hash": "dff4d48c407ccd8ddc535b58155bf27b811a269a444c730b1bebbb855b0c1537"
         }
     },
     "pre_install": [
