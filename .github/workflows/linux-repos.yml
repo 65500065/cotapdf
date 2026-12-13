@@ -1,0 +1,75 @@
+name: Publish Linux Repos
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.7)"
+        required: true
+        type: string
+
+jobs:
+  publish:
+    name: Publish Linux APT & RPM Repos (gh-pages)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download DEB & RPM from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-linux
+          gh api "repos/${{ github.repository }}/releases?per_page=20" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .assets[] | select(.name | endswith(\".deb\") or endswith(\".rpm\")) | \"\(.url) \(.name)\"" \
+            | while read -r url name; do
+                echo "Downloading $name..."
+                gh api -H "Accept: application/octet-stream" "$url" > "dist-linux/$name"
+              done
+          ls -lh dist-linux/
+
+      - name: Install repository metadata & GPG tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils createrepo-c rpm gnupg
+
+      - name: Checkout gh-pages branch
+        run: |
+          set -euo pipefail
+          mkdir -p pages-work
+          cd pages-work
+          git init
+          git config user.name "Robexe"
+          git config user.email "254796564+robexe7@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch --depth=1 origin gh-pages
+            git checkout -B gh-pages origin/gh-pages
+          else
+            git checkout --orphan gh-pages
+          fi
+
+      - name: Build and GPG-sign APT & RPM repositories
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          REPO_BASE_URL: https://robexe7.github.io/cotapdf
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          DEB_FILE=$(ls dist-linux/cotapdf_*_amd64.deb | head -n1)
+          RPM_FILE=$(ls dist-linux/cotapdf-*.x86_64.rpm | head -n1)
+          bash tools/linux/publish-repos.sh "$DEB_FILE" "$RPM_FILE" pages-work
+
+          cd pages-work
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No repository changes to publish."
+          else
+            git commit -m "Publish APT & RPM repos for ${TAG}"
+            git push origin gh-pages
+          fi

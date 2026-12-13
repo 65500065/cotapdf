@@ -92,23 +92,26 @@ RPM_DEST="$PAGES_DIR/rpm/Packages/$(basename "$RPM_FILE")"
 cp -f "$RPM_FILE" "$RPM_DEST"
 
 # Sign the RPM package itself so both dnf and zypper verify package signatures.
+# Do not override %__gpg_sign_cmd: RPM 4.x and RPM 6.0+ use different macro signatures,
+# so we let rpmsign use its native macro while routing gpg through our batch wrapper.
 if [ -n "${GPG_PASSPHRASE:-}" ]; then
   cat > "$GNUPGHOME/gpg-sign-wrapper.sh" <<EOF
 #!/usr/bin/env bash
-exec gpg --batch --no-armor --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" "\$@"
+exec gpg --batch --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" "\$@"
 EOF
 else
   cat > "$GNUPGHOME/gpg-sign-wrapper.sh" <<'EOF'
 #!/usr/bin/env bash
-exec gpg --batch --no-armor --pinentry-mode loopback "$@"
+exec gpg --batch --pinentry-mode loopback "$@"
 EOF
 fi
 chmod 700 "$GNUPGHOME/gpg-sign-wrapper.sh"
 
 rpmsign --define "_signature gpg" \
     --define "_gpg_name $KEY_FPR" \
+    --define "_openpgp_sign_id $KEY_FPR" \
+    --define "_gpg_digest_algo sha256" \
     --define "__gpg $GNUPGHOME/gpg-sign-wrapper.sh" \
-    --define "__gpg_sign_cmd %{__gpg} --force-v3-sigs --digest-algo=sha256 --no-verbose --no-secmem-warning -u \"%{_gpg_name}\" -sbo %{__signature_filename} %{__plaintext_filename}" \
     --addsign "$RPM_DEST"
 
 # Keep the 5 most recent .rpm releases.
@@ -167,4 +170,18 @@ sudo zypper --gpg-auto-import-keys refresh &amp;&amp; sudo zypper install cotapd
 EOF
 
 touch "$PAGES_DIR/.nojekyll"
+
+# Keep Vercel from attempting preview builds on gh-pages (project Root Directory is web/).
+mkdir -p "$PAGES_DIR/web"
+cat > "$PAGES_DIR/web/vercel.json" <<'EOF'
+{
+  "git": {
+    "deploymentEnabled": {
+      "gh-pages": false
+    }
+  }
+}
+EOF
+cp -f "$PAGES_DIR/web/vercel.json" "$PAGES_DIR/vercel.json"
+
 echo "Linux APT and RPM repositories built successfully in $PAGES_DIR"
